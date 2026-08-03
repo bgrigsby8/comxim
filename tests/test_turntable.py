@@ -185,6 +185,17 @@ def test_validate_config_accepts_an_empty_config():
     ) == ([], [])
 
 
+async def test_default_speed_grade_is_the_fastest_measured(monkeypatch):
+    """With no `speed_grade` configured, the table should run flat out."""
+    turntable, device = make_turntable(monkeypatch)
+    try:
+        fastest = max(turntable_mod._SPEED_CURVE, key=lambda point: point[1])[0]
+        assert device.speed_grade == fastest
+        assert turntable_mod._DEFAULT_SPEED_GRADE == fastest
+    finally:
+        await turntable.close()
+
+
 @pytest.mark.parametrize(
     "attributes,fragment",
     [
@@ -552,6 +563,40 @@ async def test_rpm_between_measured_points_interpolates(monkeypatch):
             < device.speed_grade
             < turntable_mod._RPM_TO_GRADE[0][1]
         )
+    finally:
+        await turntable.close()
+
+
+def test_speed_curve_is_invertible():
+    """Guards a future paste-in from scripts/calibrate_speed.py.
+
+    The bench unit saturates - grades 25, 50, 100 and 127 all turn at 77.3
+    s/rev - so the raw calibration output contains several grades sharing one
+    rpm. Those aliases must be collapsed before the table lands here, or
+    `grade_for_rpm` picks an arbitrary one of them for the slowest speed.
+    """
+    grades = [grade for grade, _ in turntable_mod._SPEED_CURVE]
+    rpms = [rpm for _, rpm in turntable_mod._SPEED_CURVE]
+
+    assert grades == sorted(grades), "curve must be ascending by grade"
+    assert len(set(grades)) == len(grades), "duplicate grade in the curve"
+    assert len(set(rpms)) == len(rpms), "duplicate rpm - inverse lookup is ambiguous"
+    assert rpms == sorted(rpms, reverse=True), (
+        "rpm must fall monotonically as grade rises; a plateau or kink means "
+        "interpolation is unsound and the mapping needs nearest-point selection"
+    )
+    assert min(grades) >= turntable_mod._MIN_SPEED_GRADE
+    assert max(grades) == turntable_mod._SATURATION_GRADE
+
+
+async def test_grade_above_saturation_still_works_but_warns(monkeypatch, caplog):
+    """127 is accepted by the firmware and turns at the same speed as 25."""
+    turntable, device = make_turntable(monkeypatch, speed_grade=5)
+    try:
+        with caplog.at_level("WARNING"):
+            await turntable.do_command({"command": "set_speed", "grade": 127})
+        assert device.speed_grade == 127
+        assert "saturation" in caplog.text
     finally:
         await turntable.close()
 

@@ -10,7 +10,8 @@ primitives:
 
 Those are two separate waits on purpose. ``CT+TURNSINGLE`` answers ``CR+OK;``
 *immediately* - that is an acknowledgement of receipt, not of motion. The
-turntable then spends 8-25 seconds actually turning and finally emits
+turntable then spends 8-19 seconds actually turning (for a 90 deg step,
+depending on speed grade) and finally emits
 ``CR+EVENT=TB_PAUSE;CR+EVENT=TB_END;``. Anything that sleeps a fixed duration
 instead of waiting for ``TB_END`` will be wrong on some speed grade.
 

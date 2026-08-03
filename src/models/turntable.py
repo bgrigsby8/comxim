@@ -18,7 +18,8 @@ hardware is an absolute-position turntable rather than a DC motor:
   going from 350° to 10° should be a 20° nudge, not a 340° unwind.
 * **`go_to` / `go_for` block until the table physically stops**, not until the
   device acknowledges the command. The ACK arrives in milliseconds; the move
-  takes 8-25 seconds. See `serial_link` for how the `TB_END` event is awaited.
+  takes 8-19 seconds for a 90 deg step. See `serial_link` for how the `TB_END`
+  event is awaited.
 * **`rpm` is resolved through a measured lookup table**, not a formula. The
   hardware's speed parameter is an opaque grade that runs *backwards* - see
   `_SPEED_CURVE` below.
@@ -42,8 +43,10 @@ DoCommand extras, for the protocol features the motor API has no room for:
            us computing a delta.
 
     {"command": "set_speed", "grade": 5}
-        -> `CT+SETSPEED(0-127);`. Persists until changed; this is also what
-           `speed_grade` in the config sets at startup.
+        -> `CT+SETSPEED(n);`. Persists until changed; this is also what
+           `speed_grade` in the config sets at startup. 1-127 is accepted,
+           1-25 is the range that actually changes anything, and higher is
+           slower - see `_SPEED_CURVE`.
 
     {"command": "raw", "ct": "CT+GETPN();"}
         -> power-user passthrough. Sends any CT command and returns the parsed
@@ -75,9 +78,10 @@ from serial_link import CTError, SerialLink, parse_kv
 #
 # The protocol doc says 0-127, but the bench unit rejects 0:
 # `CT+SETSPEED(0);` -> `CR+ERR=81` (parameter out of range). The real floor is 1.
-# The ceiling is still unverified - scripts/calibrate_speed.py reports which
-# grades the firmware accepts, so tighten this if 127 turns out to be rejected
-# or silently clamped too.
+#
+# 127 *is* accepted, so it stays the validation ceiling - but nothing above
+# `_SATURATION_GRADE` changes the speed. These two bounds are about what the
+# firmware will take; `_SPEED_CURVE` is about what actually does something.
 _MIN_SPEED_GRADE = 1
 _MAX_SPEED_GRADE = 127
 
@@ -87,29 +91,47 @@ _MAX_SPEED_GRADE = 127
 # strand the caller until `motion_timeout_s`.
 _MIN_MOVE_DEG = 0.05
 
-# Measured (speed grade, rpm) pairs, ascending by grade.
+# Measured (speed grade, rpm) pairs, ascending by grade. From
+# scripts/calibrate_speed.py on the bench unit (MT400RUBL100ProV6, FW V2R05C02),
+# full revolutions timed ACK-to-TB_END.
 #
-# The grade is emphatically NOT a rate. On the bench unit (MT400RUBL100ProV6,
-# FW V2R05C02) grade 127 took 77 s/rev while grade 6 took 42 s/rev - a *higher*
-# grade turns *slower*, so the parameter behaves more like a step period than a
-# speed. Note also that 21x the grade is only 1.8x the period, so it isn't a
-# plain linear period either. There's no formula to derive here; the only honest
-# mapping is a measured one.
-#
-# Seeded from two bench points, which makes everything between them a straight
-# line and everything outside them clamped. Run `scripts/calibrate_speed.py` on
-# your unit and paste its output over this list for a real fit.
+# The grade is emphatically NOT a rate - a *higher* grade turns *slower*, so it
+# behaves more like a step period. It isn't a linear period either: grade 25 is
+# 25x grade 1 but only 2.5x the time. There's no formula to derive here; the
+# only honest mapping is a measured one. Re-run the calibration script on your
+# unit and paste its output over this list.
 _SPEED_CURVE = [
-    (6, 1.4286),  # 42.0 s/rev
-    (127, 0.7792),  # 77.0 s/rev
+    (1, 1.9127),  # 31.4 s/rev
+    (3, 1.6736),  # 35.9 s/rev
+    (6, 1.4475),  # 41.5 s/rev
+    (12, 1.1157),  # 53.8 s/rev
+    (25, 0.7758),  # 77.3 s/rev
 ]
+
+# Where the hardware stops getting any slower. Grades 25, 50, 100 and 127 all
+# measured 77.3 s/rev - identical to within 0.02s - so anything above 25 is an
+# alias for 25. The curve stops there deliberately: keeping the aliases would
+# make the inverse lookup ambiguous (three grades, one rpm) and `grade_for_rpm`
+# would return an arbitrary one of them for the slowest speed.
+#
+# The firmware still *accepts* higher grades, so they aren't rejected in config -
+# they just earn a warning, since setting 127 expecting "slowest" works by
+# accident rather than by design.
+_SATURATION_GRADE = 25
 
 # Same data keyed by rpm, for going the other way (requested rpm -> grade).
 # Sorting by rpm rather than assuming the curve is monotonic in grade means a
 # replacement table with a kink still produces a usable mapping.
 _RPM_TO_GRADE = sorted((rpm, grade) for grade, rpm in _SPEED_CURVE)
 
-_FASTEST_RPM = _RPM_TO_GRADE[-1][0]
+_FASTEST_RPM, _FASTEST_GRADE = _RPM_TO_GRADE[-1]
+
+# Default to the quickest setting the hardware has. Step-and-shoot spends most
+# of its wall clock on settling and capture, so there's no reason to give away
+# rotation time; anyone who wants gentler acceleration under a tall or unstable
+# subject can raise `speed_grade`. Derived from the curve rather than hardcoded,
+# so re-calibrating keeps "the default is fastest" true.
+_DEFAULT_SPEED_GRADE = _FASTEST_GRADE
 
 # Part numbers look like `MT400RUBL100ProV6`. Anything that doesn't fit the
 # programmable-series shape still gets a try - the protocol is shared across the
@@ -190,7 +212,7 @@ class Turntable(Motor, EasyResource):
 
         self._serial_path: Optional[str] = attrs.get("serial_path") or None
         self._baud_rate = int(attrs.get("baud_rate", 115200))
-        self._speed_grade = int(attrs.get("speed_grade", 5))
+        self._speed_grade = int(attrs.get("speed_grade", _DEFAULT_SPEED_GRADE))
         self._invert_direction = bool(attrs.get("invert_direction", False))
         self._command_timeout_s = float(attrs.get("command_timeout_s", 3.0))
         # A ceiling on how long we'll wait for `TB_END`, not a delay - a move
@@ -316,6 +338,16 @@ class Turntable(Motor, EasyResource):
         grade = int(max(_MIN_SPEED_GRADE, min(_MAX_SPEED_GRADE, grade)))
         if grade == self._applied_grade:
             return
+
+        if grade > _SATURATION_GRADE:
+            # Accepted by the firmware but pointless, and it looks deliberate in
+            # a config file - worth saying out loud rather than silently obeying.
+            self.logger.warning(
+                f"speed grade {grade} is above the measured saturation point "
+                f"{_SATURATION_GRADE}; the table turns no slower than grade "
+                f"{_SATURATION_GRADE} (~{60 / rpm_for_grade(_SATURATION_GRADE):.0f} s/rev)."
+            )
+
         self._link.send(f"CT+SETSPEED({grade});")
         self._applied_grade = grade
 

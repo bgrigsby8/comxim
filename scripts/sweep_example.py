@@ -56,7 +56,7 @@ async def sweep(turntable: Motor, steps: int, settle_s: float, rpm: float, zero_
         await asyncio.sleep(settle_s)
 
         # Returns only once the table has physically stopped - no fixed sleep,
-        # which matters because a step takes 8-25s depending on speed grade.
+        # which matters because a 90 deg step takes 8-19s depending on grade.
         await turntable.go_for(rpm, step_rev)
 
     final = await turntable.get_position()

@@ -69,6 +69,11 @@ _ASSUMED_WORST_S_PER_REV = 120.0
 # device settle.
 _RECONNECT_DELAY_S = 2.0
 
+# Two grades whose s/rev differ by less than this fraction are treated as the
+# same speed. The bench unit's plateau samples differ by 0.03%, while its real
+# steps are 10%+ apart, so 1% separates them with room to spare.
+_PLATEAU_TOLERANCE = 0.01
+
 
 def read_angle(link) -> float:
     return parse_angle(parse_kv(link.send("CT+GETOFFSETANGLE();"))["offsetangle"])
@@ -299,6 +304,30 @@ def main() -> int:
     return 130 if interrupted else status
 
 
+def collapse_plateaus(ordered):
+    """Split measurements into the useful curve and the redundant aliases.
+
+    A grade whose speed matches the last kept grade to within
+    `_PLATEAU_TOLERANCE` isn't giving you anything - the bench unit measured
+    grades 25, 50, 100 and 127 at 77.3 s/rev each. Those aliases have to come
+    out before the table is used for an inverse lookup, because several grades
+    mapping to one rpm makes "which grade for this speed?" arbitrary.
+
+    Compares against the last *kept* record rather than the immediate
+    predecessor, so a long flat run collapses to its first entry instead of
+    creeping along one tolerance step at a time.
+    """
+    kept, dropped = [], []
+    for record in ordered:
+        if kept:
+            reference = kept[-1]["s_per_rev"]
+            if abs(record["s_per_rev"] - reference) <= _PLATEAU_TOLERANCE * reference:
+                dropped.append(record)
+                continue
+        kept.append(record)
+    return kept, dropped
+
+
 def report(results) -> int:
     if not results:
         print("\nNo grades were measured.")
@@ -333,36 +362,47 @@ def report(results) -> int:
         )
         return 1
 
+    ordered = sorted(measured, key=lambda r: r["grade"])
+    useful, redundant = collapse_plateaus(ordered)
+
     fastest = min(measured, key=lambda r: r["s_per_rev"])
-    slowest = max(measured, key=lambda r: r["s_per_rev"])
     print(
         f"fastest: grade {fastest['grade']} at {fastest['s_per_rev']:.1f} s/rev "
         f"({fastest['rpm']:.2f} rpm)"
     )
+    # The *lowest* grade that reaches the slowest speed, not whichever plateau
+    # sample happened to time 0.02s longer - that would name an arbitrary alias.
+    slowest = max(useful, key=lambda r: r["s_per_rev"])
     print(
         f"slowest: grade {slowest['grade']} at {slowest['s_per_rev']:.1f} s/rev "
         f"({slowest['rpm']:.2f} rpm)"
     )
 
-    # Direction of the relationship, which is the thing the current mapping gets
+    if redundant:
+        grades = ", ".join(str(r["grade"]) for r in redundant)
+        print(
+            f"\nSATURATION: grade(s) {grades} measure the same speed as a lower grade "
+            f"and are dropped from the table below - the useful range tops out at grade "
+            f"{useful[-1]['grade']}. Keeping them would make the inverse lookup "
+            "ambiguous (several grades, one rpm)."
+        )
+
+    # Direction of the relationship, which is the thing a naive mapping gets
     # wrong. Checked over the whole ordered series, not just the endpoints, so a
-    # non-monotonic curve is called out rather than averaged away.
-    ordered = sorted(measured, key=lambda r: r["grade"])
+    # non-monotonic curve is called out rather than averaged away. Plateaus are
+    # excluded first, or a saturating curve would read as non-monotonic noise.
     rising = sum(
-        1
-        for a, b in zip(ordered, ordered[1:])
-        if b["s_per_rev"] > a["s_per_rev"] + 0.5
+        1 for a, b in zip(useful, useful[1:]) if b["s_per_rev"] > a["s_per_rev"]
     )
     falling = sum(
-        1
-        for a, b in zip(ordered, ordered[1:])
-        if b["s_per_rev"] < a["s_per_rev"] - 0.5
+        1 for a, b in zip(useful, useful[1:]) if b["s_per_rev"] < a["s_per_rev"]
     )
     if rising and falling:
         print(
             f"WARNING: the curve is not monotonic ({rising} rising, {falling} falling "
-            "segments). A single linear mapping can't represent this - the module will "
-            "need the full lookup table below."
+            "segments) even after collapsing plateaus. Interpolating an inverse over "
+            "this is unsound - the module should pick the nearest measured point "
+            "instead. Say so when you paste the table in."
         )
     elif rising:
         print("higher grade = SLOWER (the grade behaves like a period, not a rate)")
@@ -374,9 +414,11 @@ def report(results) -> int:
     print("\nPaste this into src/models/turntable.py as _SPEED_CURVE:\n")
     print("# (speed grade, measured rpm) - from scripts/calibrate_speed.py")
     print("_SPEED_CURVE = [")
-    for record in ordered:
+    for record in useful:
         print(f"    ({record['grade']}, {record['rpm']:.4f}),  # {record['s_per_rev']:.1f} s/rev")
     print("]")
+    if redundant:
+        print(f"_SATURATION_GRADE = {useful[-1]['grade']}")
 
     print("\nFull results as JSON:\n")
     print(json.dumps(results, indent=2))

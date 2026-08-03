@@ -17,7 +17,7 @@ All attributes are optional. The defaults are the values verified on a
 {
   "serial_path": "/dev/ttyUSB0",
   "baud_rate": 115200,
-  "speed_grade": 5,
+  "speed_grade": 1,
   "invert_direction": false,
   "command_timeout_s": 3.0,
   "motion_timeout_s": 120.0
@@ -30,7 +30,7 @@ All attributes are optional. The defaults are the values verified on a
 |---|---|---|---|---|
 | `serial_path` | string | Optional | auto-detect | Serial device, e.g. `/dev/ttyUSB0`. If omitted, the module looks for a CH340 bridge by USB ID (`1a86:7523`) and otherwise takes the first `ttyUSB`/`ttyACM` port. Set it explicitly when more than one USB-serial device is attached. |
 | `baud_rate` | int | Optional | `115200` | Serial baud rate. The hardware is 115200 8N1 with no flow control; there is rarely a reason to change this. |
-| `speed_grade` | int | Optional | `5` | Default rotation speed, `1`–`127` (the firmware rejects `0` with `CR+ERR=81`, despite the protocol doc saying `0`–`127`). Applied at startup and used by moves that don't specify an `rpm`. **A higher grade is slower** — see [Speed selection](#speed-selection). |
+| `speed_grade` | int | Optional | `1` (fastest) | Default rotation speed. **A higher grade is slower, and the useful range is `1`–`25`** — `0` is rejected with `CR+ERR=81`, and everything above `25` turns at the same speed as `25`. Grade 1 is 31 s/rev, grade 25 is 77 s/rev. Applied at startup and used by moves that don't specify an `rpm`. Raise it for gentler acceleration under a tall or unstable subject. See [Speed selection](#speed-selection). |
 | `invert_direction` | bool | Optional | `false` | Set `true` if direction `0` decreases the reported offset angle on your unit. See the calibration procedure in the [README](README.md#direction-sign-calibration-do-this-once-per-unit). |
 | `command_timeout_s` | float | Optional | `3.0` | How long to wait for a `CR+OK`/`CR+ERR` acknowledgement. Not a motion timeout. |
 | `motion_timeout_s` | float | Optional | `120.0` | Ceiling on waiting for the `TB_END` motion-complete event. A move returns as soon as the event arrives, so this only bounds a jam or a lost event. A full revolution at the slowest measured grade is about 77 s. |
@@ -40,7 +40,7 @@ All attributes are optional. The defaults are the values verified on a
 ```json
 {
   "serial_path": "/dev/ttyUSB0",
-  "speed_grade": 5,
+  "speed_grade": 1,
   "invert_direction": false
 }
 ```
@@ -67,43 +67,61 @@ direction sign.
 ### Blocking semantics
 
 `CT+TURNSINGLE` answers `CR+OK;` within milliseconds — that acknowledges
-*receipt*, not motion. The table then turns for 8–25 seconds and emits
+*receipt*, not motion. The table then turns for 8–19 seconds (a 90° step,
+depending on speed grade) and emits
 `CR+EVENT=TB_END;` asynchronously. `go_to` and `go_for` wait for that event, so
 they return only once the table has stopped and `get_position` is immediately
 accurate. Callers should not add sleeps of their own.
 
 ### Speed selection
 
-**A higher speed grade turns the table more slowly.** Measured on the bench
-unit (`MT400RUBL100ProV6`, `FW V2R05C02`):
+**A higher speed grade turns the table more slowly, and the useful range is
+1–25.** Measured on the bench unit (`MT400RUBL100ProV6`, `FW V2R05C02`), full
+revolutions timed from ACK to `TB_END`:
 
-| grade | s/rev | rpm |
-|---|---|---|
-| 6 | 42 | 1.43 |
-| 127 | 77 | 0.78 |
+| grade | s/rev | rpm | |
+|---|---|---|---|
+| 0 | — | — | rejected, `CR+ERR=81` |
+| 1 | 31.4 | 1.91 | fastest |
+| 3 | 35.9 | 1.67 | |
+| 6 | 41.5 | 1.45 | |
+| 12 | 53.8 | 1.12 | |
+| 25 | 77.3 | 0.78 | slowest |
+| 50 | 77.3 | 0.78 | saturated — same as 25 |
+| 100 | 77.3 | 0.78 | saturated |
+| 127 | 77.3 | 0.78 | saturated |
 
-The parameter behaves more like a step period than a rate — though not a linear
-one, since 21× the grade produces only 1.8× the period. There's no formula to
-derive, so the module carries a measured lookup table (`_SPEED_CURVE` in
-`src/models/turntable.py`) and interpolates between the points, clamping outside
-them rather than extrapolating.
+Two things to take from that. The parameter behaves like a step period rather
+than a rate, but not a linear one — grade 25 is 25× grade 1 and only 2.5× the
+time. And it **saturates at grade 25**: 25, 50, 100 and 127 all measured 77.3
+s/rev, identical to within 0.02 s. Anything above 25 is an alias.
 
-The table shipped here is seeded from just those two points. To fit your own
-unit properly:
+So `_SPEED_CURVE` in `src/models/turntable.py` stops at 25. The aliases are
+excluded deliberately — several grades sharing one rpm would make the inverse
+lookup ambiguous, and `go_for(0.5, ...)` would pick an arbitrary one of them.
+The module interpolates between the measured points and clamps outside them
+rather than extrapolating.
+
+Grades above 25 are still *accepted* (the firmware takes them), but setting one
+logs a warning, since expecting 127 to mean "slowest" works by accident.
+
+To fit your own unit:
 
 ```bash
+sudo systemctl stop viam-server
 ./venv/bin/python scripts/calibrate_speed.py
 ```
 
-It times a revolution at a spread of grades, reports whether any are rejected by
-the firmware, warns if the curve turns out non-monotonic, and prints a
-paste-ready `_SPEED_CURVE` block.
+It times a revolution at a spread of grades, reports which the firmware rejects,
+detects and collapses saturation plateaus, warns if the curve is non-monotonic,
+and prints a paste-ready `_SPEED_CURVE` block.
 
 Precedence for a single move, highest first:
 
-1. `extra={"speed_grade": n}` — exact, `1`–`127`, no interpolation.
+1. `extra={"speed_grade": n}` — exact, no interpolation. `1`–`127` is accepted;
+   `1`–`25` is the range that actually does anything.
 2. A positive `rpm` argument — looked up against the measured curve.
-3. The configured `speed_grade`.
+3. The configured `speed_grade`, which defaults to `1` — the fastest grade.
 
 The grade is sticky on the device, so it's only re-sent when it changes.
 
@@ -129,7 +147,7 @@ Cached identity plus a live position read.
   "serial_path": "/dev/ttyUSB0",
   "offset_angle_deg": -146.55,
   "position_rev": -0.407,
-  "speed_grade": 5,
+  "speed_grade": 1,
   "invert_direction": false,
   "is_moving": false
 }
@@ -147,7 +165,8 @@ delta.
 
 ### `set_speed`
 
-`CT+SETSPEED(n);` with `n` in `1`–`127`. Also becomes the default for later
+`CT+SETSPEED(n);` with `n` in `1`–`127` (only `1`–`25` changes the speed; see
+[Speed selection](#speed-selection)). Also becomes the default for later
 moves that don't specify an `rpm`.
 
 ```json

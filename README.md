@@ -49,7 +49,7 @@ the values verified on the bench.
 {
   "serial_path": "/dev/ttyUSB0",
   "baud_rate": 115200,
-  "speed_grade": 5,
+  "speed_grade": 1,
   "invert_direction": false,
   "command_timeout_s": 3.0,
   "motion_timeout_s": 120.0
@@ -104,33 +104,48 @@ sudo systemctl start viam-server
 If a script can't open the port, `sudo lsof /dev/ttyUSB0` will name whatever is
 holding it.
 
-## Speed calibration (recommended, once per unit)
+## Speed
 
-**A higher speed grade turns the table more slowly.** On the bench unit, grade
-127 took 77 s/rev while grade 6 took 42 s/rev. The grade behaves like a step
-period rather than a rate, and not a linear one — 21× the grade produced only
-1.8× the period — so there's nothing to derive analytically.
+**A higher speed grade turns the table more slowly, and the useful range is
+1–25.** Measured on the bench unit (`MT400RUBL100ProV6`, `FW V2R05C02`):
 
-The usable range is also narrower than documented: `CT+SETSPEED(0);` answers
-`CR+ERR=81` (parameter out of range), so grades start at **1**, not 0.
+| grade | 1 | 3 | 6 | 12 | 25 | 50 | 100 | 127 |
+|---|---|---|---|---|---|---|---|---|
+| s/rev | 31.4 | 35.9 | 41.5 | 53.8 | 77.3 | 77.3 | 77.3 | 77.3 |
 
-The module therefore maps the motor API's `rpm` argument through a measured
-lookup table (`_SPEED_CURVE` in `src/models/turntable.py`), which ships seeded
-from only those two points. To fit your unit:
+Three things fall out of that, all of which the module now accounts for:
+
+- **The grade is inverted** — it behaves like a step period, not a rate. Grade 1
+  is the fastest setting.
+- **It's not a linear period either** — grade 25 is 25× grade 1 but only 2.5×
+  the time. There's nothing to derive analytically, so `rpm` is mapped through
+  a measured lookup table (`_SPEED_CURVE` in `src/models/turntable.py`).
+- **It saturates at grade 25** — 25, 50, 100 and 127 all measured 77.3 s/rev,
+  within 0.02 s of each other. Grades above 25 are accepted but do nothing, and
+  setting one logs a warning. They're excluded from the table because several
+  grades sharing one rpm would make the reverse lookup ambiguous.
+
+`CT+SETSPEED(0);` is rejected outright with `CR+ERR=81`, so grades start at 1
+despite the protocol doc claiming 0–127.
+
+**The default `speed_grade` is 1 — the fastest.** Step-and-shoot spends most of
+its wall clock settling and capturing, so there's no reason to give away
+rotation time. Raise it if a tall or unstable subject needs gentler
+acceleration.
+
+To re-fit the curve on a different unit:
 
 ```bash
+sudo systemctl stop viam-server
 ./venv/bin/python scripts/calibrate_speed.py
 ```
 
-It times a revolution at a spread of grades, reports which grades the firmware
-rejects, warns if the curve is non-monotonic, and prints a paste-ready
-`_SPEED_CURVE` block. Budget about ten minutes of continuous rotation. It
-checkpoints to `speed_calibration.json` after every grade and reconnects through
-transient link failures, so a flaky cable doesn't cost you the whole run.
-
-Until then, `rpm` is interpolated between two points and clamped outside them;
-`speed_grade` and `extra={"speed_grade": n}` pass straight through to the
-hardware and are unaffected either way.
+It times a revolution at a spread of grades, reports which the firmware rejects,
+detects and collapses saturation plateaus, warns if the curve is non-monotonic,
+and prints a paste-ready `_SPEED_CURVE` block. Budget about ten minutes of
+continuous rotation. It checkpoints to `speed_calibration.json` after every
+grade and reconnects through transient link failures, so a flaky cable doesn't
+cost you the whole run.
 
 ## Sweeping
 
@@ -165,7 +180,8 @@ surprising if you go poking at the port with `screen` or `miniterm`.
   response. The tokenizer accepts `;`, CR and LF, plus an implicit boundary
   before any `CR+`, so a missing terminator can't glue two tokens together.
 - **An ACK is not a completed move.** `CT+TURNSINGLE` returns `CR+OK;` in
-  milliseconds; the table then turns for 8–25 seconds and finally emits
+  milliseconds; the table then turns for 8–19 seconds (a 90° step, depending
+  on grade) and finally emits
   `CR+EVENT=TB_PAUSE;CR+EVENT=TB_END;` asynchronously. Never sleep a fixed
   duration for motion — the module waits for `TB_END`.
 - **Part-number naming varies across the line.** The bench unit reports
@@ -173,10 +189,10 @@ surprising if you go poking at the port with `screen` or `miniterm`.
   programmable series logs a warning but is not rejected; the CT protocol is
   shared, though older units may answer `CR+ERR=40` (unsupported) to some
   commands.
-- **The speed grade runs backwards, and 0 is illegal.** Higher grade = slower
-  (grade 127 is 77 s/rev; grade 6 is 42 s/rev), and `CT+SETSPEED(0);` answers
-  `CR+ERR=81` even though the protocol doc says the range is 0–127. The module
-  clamps to 1–127 and maps `rpm` through a measured table.
+- **The speed grade runs backwards, 0 is illegal, and it saturates at 25.**
+  Grade 1 is the fastest (31 s/rev), grade 25 the slowest (77 s/rev), and
+  26–127 are all aliases for 25. `CT+SETSPEED(0);` answers `CR+ERR=81` despite
+  the protocol doc claiming 0–127. See [Speed](#speed).
 - **`set_power` and `set_rpm` are not supported.** Both mean open-loop
   continuous rotation, which isn't what this hardware does. They raise with a
   message pointing at `go_to`/`go_for`.
