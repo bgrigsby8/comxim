@@ -20,8 +20,7 @@ All attributes are optional. The defaults are the values verified on a
   "speed_grade": 5,
   "invert_direction": false,
   "command_timeout_s": 3.0,
-  "motion_timeout_s": 120.0,
-  "max_rpm": 2.0
+  "motion_timeout_s": 120.0
 }
 ```
 
@@ -31,11 +30,10 @@ All attributes are optional. The defaults are the values verified on a
 |---|---|---|---|---|
 | `serial_path` | string | Optional | auto-detect | Serial device, e.g. `/dev/ttyUSB0`. If omitted, the module looks for a CH340 bridge by USB ID (`1a86:7523`) and otherwise takes the first `ttyUSB`/`ttyACM` port. Set it explicitly when more than one USB-serial device is attached. |
 | `baud_rate` | int | Optional | `115200` | Serial baud rate. The hardware is 115200 8N1 with no flow control; there is rarely a reason to change this. |
-| `speed_grade` | int | Optional | `5` | Default rotation speed, `0`–`127`. Applied at startup and used by moves that don't specify an `rpm`. Roughly 30–90 s/rev across the range. |
+| `speed_grade` | int | Optional | `5` | Default rotation speed, `0`–`127`. Applied at startup and used by moves that don't specify an `rpm`. **A higher grade is slower** — see [Speed selection](#speed-selection). |
 | `invert_direction` | bool | Optional | `false` | Set `true` if direction `0` decreases the reported offset angle on your unit. See the calibration procedure in the [README](README.md#direction-sign-calibration-do-this-once-per-unit). |
 | `command_timeout_s` | float | Optional | `3.0` | How long to wait for a `CR+OK`/`CR+ERR` acknowledgement. Not a motion timeout. |
-| `motion_timeout_s` | float | Optional | `120.0` | Ceiling on waiting for the `TB_END` motion-complete event. A move returns as soon as the event arrives, so this only bounds a jam or a lost event. A full revolution at the slowest grade is about 90 s. |
-| `max_rpm` | float | Optional | `2.0` | The rpm treated as full speed when mapping a motor-API `rpm` argument onto a `0`–`127` speed grade. A rough linear fit, not a calibration — pass `extra: {"speed_grade": n}` when you need an exact grade. |
+| `motion_timeout_s` | float | Optional | `120.0` | Ceiling on waiting for the `TB_END` motion-complete event. A move returns as soon as the event arrives, so this only bounds a jam or a lost event. A full revolution at the slowest measured grade is about 77 s. |
 
 ### Example Configuration
 
@@ -76,13 +74,41 @@ accurate. Callers should not add sleeps of their own.
 
 ### Speed selection
 
+**A higher speed grade turns the table more slowly.** Measured on the bench
+unit (`MT400RUBL100ProV6`, `FW V2R05C02`):
+
+| grade | s/rev | rpm |
+|---|---|---|
+| 6 | 42 | 1.43 |
+| 127 | 77 | 0.78 |
+
+The parameter behaves more like a step period than a rate — though not a linear
+one, since 21× the grade produces only 1.8× the period. There's no formula to
+derive, so the module carries a measured lookup table (`_SPEED_CURVE` in
+`src/models/turntable.py`) and interpolates between the points, clamping outside
+them rather than extrapolating.
+
+The table shipped here is seeded from just those two points. To fit your own
+unit properly:
+
+```bash
+./venv/bin/python scripts/calibrate_speed.py
+```
+
+It times a revolution at a spread of grades, reports whether any are rejected by
+the firmware, warns if the curve turns out non-monotonic, and prints a
+paste-ready `_SPEED_CURVE` block.
+
 Precedence for a single move, highest first:
 
-1. `extra={"speed_grade": n}` — exact, `0`–`127`.
-2. A positive `rpm` argument — scaled linearly against `max_rpm`.
+1. `extra={"speed_grade": n}` — exact, `0`–`127`, no interpolation.
+2. A positive `rpm` argument — looked up against the measured curve.
 3. The configured `speed_grade`.
 
 The grade is sticky on the device, so it's only re-sent when it changes.
+
+`is_powered()` reports speed relative to the fastest measured grade, not
+`grade / 127` — that would be upside down.
 
 ## DoCommand
 

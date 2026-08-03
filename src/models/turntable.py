@@ -19,6 +19,9 @@ hardware is an absolute-position turntable rather than a DC motor:
 * **`go_to` / `go_for` block until the table physically stops**, not until the
   device acknowledges the command. The ACK arrives in milliseconds; the move
   takes 8-25 seconds. See `serial_link` for how the `TB_END` event is awaited.
+* **`rpm` is resolved through a measured lookup table**, not a formula. The
+  hardware's speed parameter is an opaque grade that runs *backwards* - see
+  `_SPEED_CURVE` below.
 * **`set_power` / `set_rpm` are unsupported** - they mean open-loop continuous
   rotation, which is not what this hardware or this use case is about. They
   raise with a message pointing at `go_to`/`go_for`.
@@ -78,11 +81,29 @@ _MAX_SPEED_GRADE = 127
 # strand the caller until `motion_timeout_s`.
 _MIN_MOVE_DEG = 0.05
 
-# Fallback for `rpm` -> speed-grade conversion. The bench unit runs roughly
-# 30-90 s/rev across its grade range, so full grade is ~2 rev/min. This is a
-# rough linear fit, not a calibration - override it with `max_rpm` in the
-# config, or bypass it entirely with extra={"speed_grade": n}.
-_DEFAULT_MAX_RPM = 2.0
+# Measured (speed grade, rpm) pairs, ascending by grade.
+#
+# The grade is emphatically NOT a rate. On the bench unit (MT400RUBL100ProV6,
+# FW V2R05C02) grade 127 took 77 s/rev while grade 6 took 42 s/rev - a *higher*
+# grade turns *slower*, so the parameter behaves more like a step period than a
+# speed. Note also that 21x the grade is only 1.8x the period, so it isn't a
+# plain linear period either. There's no formula to derive here; the only honest
+# mapping is a measured one.
+#
+# Seeded from two bench points, which makes everything between them a straight
+# line and everything outside them clamped. Run `scripts/calibrate_speed.py` on
+# your unit and paste its output over this list for a real fit.
+_SPEED_CURVE = [
+    (6, 1.4286),  # 42.0 s/rev
+    (127, 0.7792),  # 77.0 s/rev
+]
+
+# Same data keyed by rpm, for going the other way (requested rpm -> grade).
+# Sorting by rpm rather than assuming the curve is monotonic in grade means a
+# replacement table with a kink still produces a usable mapping.
+_RPM_TO_GRADE = sorted((rpm, grade) for grade, rpm in _SPEED_CURVE)
+
+_FASTEST_RPM = _RPM_TO_GRADE[-1][0]
 
 # Part numbers look like `MT400RUBL100ProV6`. Anything that doesn't fit the
 # programmable-series shape still gets a try - the protocol is shared across the
@@ -148,7 +169,7 @@ class Turntable(Motor, EasyResource):
         if invert is not None and not isinstance(invert, bool):
             raise ValueError("`invert_direction` must be a boolean")
 
-        for key in ("command_timeout_s", "motion_timeout_s", "max_rpm"):
+        for key in ("command_timeout_s", "motion_timeout_s"):
             value = attrs.get(key)
             if value is not None and (not _is_number(value) or value <= 0):
                 raise ValueError(f"`{key}` must be a positive number of seconds")
@@ -170,7 +191,6 @@ class Turntable(Motor, EasyResource):
         # returns as soon as the event lands. A full revolution at the slowest
         # grade is ~90s, so the default leaves comfortable margin.
         self._motion_timeout_s = float(attrs.get("motion_timeout_s", 120.0))
-        self._max_rpm = float(attrs.get("max_rpm", _DEFAULT_MAX_RPM))
 
         # +1 or -1. Multiplies both the reported angle and the commanded
         # direction so that "positive revolutions" means one consistent physical
@@ -297,10 +317,11 @@ class Turntable(Motor, EasyResource):
         """Pick a speed grade for this move.
 
         Precedence: an explicit extra={"speed_grade": n} wins, then a positive
-        `rpm` scaled linearly against `max_rpm`, then the configured default.
-        The rpm path is approximate by nature - the hardware exposes a grade,
-        not a rate - so callers that care about exact timing should set the
-        grade directly.
+        `rpm` looked up against the measured curve, then the configured default.
+
+        The rpm path is only as good as `_SPEED_CURVE`, and rpm outside the
+        measured range clamps to the nearest end rather than extrapolating.
+        Callers that care about exact timing should set the grade directly.
         """
         if extra:
             override = extra.get("speed_grade")
@@ -310,8 +331,11 @@ class Turntable(Motor, EasyResource):
         if rpm is None or rpm <= 0:
             return self._speed_grade
 
-        fraction = min(abs(rpm) / self._max_rpm, 1.0)
-        return int(round(fraction * _MAX_SPEED_GRADE))
+        grade = max(_MIN_SPEED_GRADE, min(_MAX_SPEED_GRADE, grade_for_rpm(rpm)))
+        self.logger.debug(
+            f"rpm {rpm:g} -> speed grade {grade} (~{rpm_for_grade(grade):.2f} rpm measured)"
+        )
+        return grade
 
     # ------------------------------------------------------------------
     # Position (blocking helpers)
@@ -488,15 +512,18 @@ class Turntable(Motor, EasyResource):
         timeout: Optional[float] = None,
         **kwargs,
     ) -> Tuple[bool, float]:
-        """Whether the table is turning, and the speed grade as a 0-1 fraction.
+        """Whether the table is turning, and how fast as a 0-1 fraction.
 
-        The hardware has no power/duty concept, so the fraction reports the
-        configured speed grade rather than a measured load.
+        The hardware has no power or duty-cycle concept, so the fraction is the
+        current speed relative to the fastest measured grade. Deliberately not
+        `grade / 127`: a higher grade is *slower* on this hardware, so that
+        would report the fraction upside down.
         """
         if not self._moving:
             return False, 0.0
         grade = self._applied_grade if self._applied_grade is not None else self._speed_grade
-        return True, grade / _MAX_SPEED_GRADE
+        fraction = rpm_for_grade(grade) / _FASTEST_RPM
+        return True, max(0.0, min(1.0, fraction))
 
     async def get_properties(
         self,
@@ -626,3 +653,38 @@ def _is_number(value: Any) -> bool:
     """True for real numbers. Excludes bool, which is an int in Python and
     would otherwise sail through a range check as 0 or 1."""
     return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _interpolate(points, x: float) -> float:
+    """Piecewise-linear lookup over (x, y) pairs sorted ascending by x.
+
+    Clamps outside the measured range rather than extrapolating - past the ends
+    of the curve we have no idea what the hardware does, and guessing there is
+    how you end up commanding a grade the firmware rejects.
+    """
+    if x <= points[0][0]:
+        return float(points[0][1])
+    if x >= points[-1][0]:
+        return float(points[-1][1])
+    for (x0, y0), (x1, y1) in zip(points, points[1:]):
+        if x0 <= x <= x1:
+            span = x1 - x0
+            if span == 0:
+                return float(y0)
+            return y0 + (x - x0) / span * (y1 - y0)
+    return float(points[-1][1])  # pragma: no cover - unreachable given the clamps
+
+
+def grade_for_rpm(rpm: float) -> int:
+    """Speed grade that comes closest to `rpm`, per the measured curve.
+
+    Because higher grades are slower on this hardware, asking for more speed
+    returns a *lower* number. That inversion is the whole point of doing this
+    from data.
+    """
+    return int(round(_interpolate(_RPM_TO_GRADE, abs(rpm))))
+
+
+def rpm_for_grade(grade: int) -> float:
+    """Approximate rpm the table turns at a given speed grade."""
+    return _interpolate(_SPEED_CURVE, grade)

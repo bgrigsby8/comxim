@@ -52,8 +52,7 @@ the values verified on the bench.
   "speed_grade": 5,
   "invert_direction": false,
   "command_timeout_s": 3.0,
-  "motion_timeout_s": 120.0,
-  "max_rpm": 2.0
+  "motion_timeout_s": 120.0
 }
 ```
 
@@ -87,6 +86,30 @@ don't, `go_to` will drive the long way round or oscillate. One-time check:
 `invert_direction` flips both the reported angle and the commanded direction
 together, so afterwards positive revolutions always mean one consistent physical
 direction.
+
+## Speed calibration (recommended, once per unit)
+
+**A higher speed grade turns the table more slowly.** On the bench unit, grade
+127 took 77 s/rev while grade 6 took 42 s/rev. The grade behaves like a step
+period rather than a rate, and not a linear one — 21× the grade produced only
+1.8× the period — so there's nothing to derive analytically.
+
+The module therefore maps the motor API's `rpm` argument through a measured
+lookup table (`_SPEED_CURVE` in `src/models/turntable.py`), which ships seeded
+from only those two points. To fit your unit:
+
+```bash
+./venv/bin/python scripts/calibrate_speed.py
+```
+
+It times a revolution at a spread of grades, reports whether the firmware
+rejects any of them (which would mean the usable range is narrower than
+`0`–`127`), warns if the curve is non-monotonic, and prints a paste-ready
+`_SPEED_CURVE` block. Budget about ten minutes of continuous rotation.
+
+Until then, `rpm` is interpolated between two points and clamped outside them;
+`speed_grade` and `extra={"speed_grade": n}` pass straight through to the
+hardware and are unaffected either way.
 
 ## Sweeping
 
@@ -138,7 +161,7 @@ surprising if you go poking at the port with `screen` or `miniterm`.
 ```bash
 ./setup.sh                              # venv + dependencies
 ./venv/bin/python -m pip install -r requirements-dev.txt
-./venv/bin/python -m pytest             # 150 tests, no hardware needed
+./venv/bin/python -m pytest             # 154 tests, no hardware needed
 ./venv/bin/python scripts/smoke_test.py # needs the turntable plugged in
 ```
 
@@ -155,4 +178,5 @@ Layout:
 | `src/serial_link.py` | The owned serial connection: reader thread, command round trips, event waits, reconnect. |
 | `src/models/turntable.py` | The Viam motor component. |
 | `scripts/smoke_test.py` | Live-hardware bring-up, no viam-server needed. |
+| `scripts/calibrate_speed.py` | Times a revolution per speed grade; emits the `_SPEED_CURVE` table. |
 | `scripts/sweep_example.py` | Client-side N-stop sweep against a configured machine. |

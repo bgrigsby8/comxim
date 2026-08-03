@@ -14,6 +14,7 @@ import asyncio
 import threading
 import time
 
+import models.turntable as turntable_mod
 import pytest
 import serial_link
 from fake_serial import FakeSerial
@@ -194,7 +195,6 @@ def test_validate_config_accepts_an_empty_config():
         ({"baud_rate": 0}, "baud_rate"),
         ({"command_timeout_s": 0}, "command_timeout_s"),
         ({"motion_timeout_s": -5}, "motion_timeout_s"),
-        ({"max_rpm": 0}, "max_rpm"),
         ({"invert_direction": "yes"}, "boolean"),
     ],
 )
@@ -511,16 +511,91 @@ async def test_get_geometries_is_empty(monkeypatch):
 # ----------------------------------------------------------------------
 
 
-async def test_rpm_maps_onto_a_speed_grade(monkeypatch):
-    turntable, device = make_turntable(monkeypatch, speed_grade=5, max_rpm=2.0)
-    try:
-        await turntable.go_for(2.0, 0.25)  # max_rpm -> full grade
-        assert device.speed_grade == 127
+async def test_faster_rpm_selects_a_lower_grade(monkeypatch):
+    """The inversion, pinned.
 
-        await turntable.go_for(1.0, 0.25)  # half -> half grade
-        assert device.speed_grade == 64
+    On this hardware a higher speed grade turns *slower* (grade 127 measured
+    77 s/rev against grade 6's 42 s/rev), so asking for more rpm has to pick a
+    smaller number. Written against the ends of `_SPEED_CURVE` rather than
+    literal grades, so re-running scripts/calibrate_speed.py and pasting a new
+    table doesn't invalidate the test.
+    """
+    fastest_grade = min(turntable_mod._SPEED_CURVE, key=lambda point: -point[1])[0]
+    slowest_grade = min(turntable_mod._SPEED_CURVE, key=lambda point: point[1])[0]
+    assert fastest_grade < slowest_grade, "curve no longer inverted - update this test"
+
+    turntable, device = make_turntable(monkeypatch, speed_grade=50)
+    try:
+        await turntable.go_for(99.0, 0.05)  # far above anything measured
+        assert device.speed_grade == fastest_grade
+
+        await turntable.go_for(0.01, 0.05)  # far below
+        assert device.speed_grade == slowest_grade
     finally:
         await turntable.close()
+
+
+async def test_rpm_between_measured_points_interpolates(monkeypatch):
+    """A request inside the measured range lands strictly between the two
+    bracketing grades rather than snapping to an endpoint."""
+    low_rpm, high_rpm = turntable_mod._RPM_TO_GRADE[0][0], turntable_mod._RPM_TO_GRADE[-1][0]
+    midpoint = (low_rpm + high_rpm) / 2
+
+    turntable, device = make_turntable(monkeypatch)
+    try:
+        await turntable.go_for(midpoint, 0.05)
+        assert (
+            turntable_mod._RPM_TO_GRADE[-1][1]
+            < device.speed_grade
+            < turntable_mod._RPM_TO_GRADE[0][1]
+        )
+    finally:
+        await turntable.close()
+
+
+def test_rpm_and_grade_lookups_are_consistent():
+    """Round-tripping a measured point through both directions returns it."""
+    for grade, rpm in turntable_mod._SPEED_CURVE:
+        assert turntable_mod.rpm_for_grade(grade) == pytest.approx(rpm)
+        assert turntable_mod.grade_for_rpm(rpm) == grade
+
+
+def test_rpm_lookup_clamps_instead_of_extrapolating():
+    """Past the ends of the curve we know nothing, so don't invent values."""
+    grades = [grade for grade, _ in turntable_mod._SPEED_CURVE]
+    for rpm in (0.0, 0.001, 1e6):
+        assert min(grades) <= turntable_mod.grade_for_rpm(rpm) <= max(grades)
+
+    rpms = [rpm for _, rpm in turntable_mod._SPEED_CURVE]
+    for grade in (-50, 0, 500):
+        assert min(rpms) <= turntable_mod.rpm_for_grade(grade) <= max(rpms)
+
+
+async def test_is_powered_fraction_follows_speed_not_grade_number(monkeypatch):
+    """`grade / 127` would report this upside down."""
+    fastest_grade = max(turntable_mod._SPEED_CURVE, key=lambda point: point[1])[0]
+    slowest_grade = min(turntable_mod._SPEED_CURVE, key=lambda point: point[1])[0]
+
+    turntable, _ = make_turntable(monkeypatch, speed_grade=fastest_grade)
+    try:
+        move = asyncio.create_task(turntable.go_for(0, 0.25))
+        await asyncio.sleep(MOVE_TIME_S / 2)
+        _, fast_fraction = await turntable.is_powered()
+        await move
+    finally:
+        await turntable.close()
+
+    turntable, _ = make_turntable(monkeypatch, speed_grade=slowest_grade)
+    try:
+        move = asyncio.create_task(turntable.go_for(0, 0.25))
+        await asyncio.sleep(MOVE_TIME_S / 2)
+        _, slow_fraction = await turntable.is_powered()
+        await move
+    finally:
+        await turntable.close()
+
+    assert fast_fraction == pytest.approx(1.0)
+    assert slow_fraction < fast_fraction
 
 
 async def test_zero_rpm_falls_back_to_the_configured_grade(monkeypatch):
