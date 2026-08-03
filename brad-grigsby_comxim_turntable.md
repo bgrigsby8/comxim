@@ -1,0 +1,169 @@
+# Model brad-grigsby:comxim:turntable
+
+A `rdk:component:motor` component for ComXim programmable motorized turntables
+(MTxRUWSLPro / MTxRUBLPro and other "CT" protocol units) connected over USB
+serial at 115200 8N1.
+
+The physical model and firmware are detected at startup (`CT+GETPN();` /
+`CT+GETFWV();`) and logged, so one generic `turntable` model covers the line
+rather than a per-SKU model.
+
+## Configuration
+
+All attributes are optional. The defaults are the values verified on a
+`MT400RUBL100ProV6` running `FW V2R05C02`.
+
+```json
+{
+  "serial_path": "/dev/ttyUSB0",
+  "baud_rate": 115200,
+  "speed_grade": 5,
+  "invert_direction": false,
+  "command_timeout_s": 3.0,
+  "motion_timeout_s": 120.0,
+  "max_rpm": 2.0
+}
+```
+
+### Attributes
+
+| Name | Type | Inclusion | Default | Description |
+|---|---|---|---|---|
+| `serial_path` | string | Optional | auto-detect | Serial device, e.g. `/dev/ttyUSB0`. If omitted, the module looks for a CH340 bridge by USB ID (`1a86:7523`) and otherwise takes the first `ttyUSB`/`ttyACM` port. Set it explicitly when more than one USB-serial device is attached. |
+| `baud_rate` | int | Optional | `115200` | Serial baud rate. The hardware is 115200 8N1 with no flow control; there is rarely a reason to change this. |
+| `speed_grade` | int | Optional | `5` | Default rotation speed, `0`–`127`. Applied at startup and used by moves that don't specify an `rpm`. Roughly 30–90 s/rev across the range. |
+| `invert_direction` | bool | Optional | `false` | Set `true` if direction `0` decreases the reported offset angle on your unit. See the calibration procedure in the [README](README.md#direction-sign-calibration-do-this-once-per-unit). |
+| `command_timeout_s` | float | Optional | `3.0` | How long to wait for a `CR+OK`/`CR+ERR` acknowledgement. Not a motion timeout. |
+| `motion_timeout_s` | float | Optional | `120.0` | Ceiling on waiting for the `TB_END` motion-complete event. A move returns as soon as the event arrives, so this only bounds a jam or a lost event. A full revolution at the slowest grade is about 90 s. |
+| `max_rpm` | float | Optional | `2.0` | The rpm treated as full speed when mapping a motor-API `rpm` argument onto a `0`–`127` speed grade. A rough linear fit, not a calibration — pass `extra: {"speed_grade": n}` when you need an exact grade. |
+
+### Example Configuration
+
+```json
+{
+  "serial_path": "/dev/ttyUSB0",
+  "speed_grade": 5,
+  "invert_direction": false
+}
+```
+
+## Motor API
+
+Positions are in **revolutions**, per the Viam motor API: `1.0` = 360°. The
+hardware reports degrees off zero, so the module divides by 360 and applies the
+direction sign.
+
+| Method | Behaviour |
+|---|---|
+| `get_position()` | Current position in revolutions, from `CT+GETOFFSETANGLE();`. Readable during a move — it reports the instantaneous angle. |
+| `go_to(rpm, position_revolutions)` | Rotate to an absolute position **the short way round** (350° → 10° is a 20° nudge, not a 340° unwind), then block until the table has physically stopped. |
+| `go_for(rpm, revolutions)` | Relative move, blocking until motion completes. Not wrapped — `go_for(rpm, 2.0)` really turns twice. |
+| `reset_zero_position(offset)` | `CT+SETZERO();` — makes the current position the new zero. A non-zero `offset` raises `NotImplementedError`; the hardware can only zero where it stands. |
+| `stop()` | `CT+SETSTOP();`. Works while another call is blocked mid-move: the blocked `go_to`/`go_for` raises `CTAborted` rather than returning as if it had arrived. |
+| `is_moving()` | Whether a move is in flight, tracked from the `TURNSINGLE` acknowledgement to `TB_END`. |
+| `is_powered()` | `(is_moving, speed_grade / 127)`. The hardware has no duty-cycle concept, so the fraction reports the configured grade, not measured load. |
+| `get_properties()` | `position_reporting: true`. |
+| `set_power(power)` | **Not supported** — raises. Open-loop continuous rotation isn't what this hardware does. |
+| `set_rpm(rpm)` | **Not supported** — raises. Use `go_for` with a bounded distance. |
+
+### Blocking semantics
+
+`CT+TURNSINGLE` answers `CR+OK;` within milliseconds — that acknowledges
+*receipt*, not motion. The table then turns for 8–25 seconds and emits
+`CR+EVENT=TB_END;` asynchronously. `go_to` and `go_for` wait for that event, so
+they return only once the table has stopped and `get_position` is immediately
+accurate. Callers should not add sleeps of their own.
+
+### Speed selection
+
+Precedence for a single move, highest first:
+
+1. `extra={"speed_grade": n}` — exact, `0`–`127`.
+2. A positive `rpm` argument — scaled linearly against `max_rpm`.
+3. The configured `speed_grade`.
+
+The grade is sticky on the device, so it's only re-sent when it changes.
+
+## DoCommand
+
+For the protocol features the motor API has no room for.
+
+### `get_info`
+
+Cached identity plus a live position read.
+
+```json
+{ "command": "get_info" }
+```
+
+```json
+{
+  "part_number": "MT400RUBL100ProV6",
+  "firmware": "FW V2R05C02",
+  "serial_path": "/dev/ttyUSB0",
+  "offset_angle_deg": -146.55,
+  "position_rev": -0.407,
+  "speed_grade": 5,
+  "invert_direction": false,
+  "is_moving": false
+}
+```
+
+### `to_zero`
+
+`CT+TOZERO();`, blocking until motion completes. Distinct from `go_to(rpm, 0)`:
+the hardware drives to its own stored zero rather than the module computing a
+delta.
+
+```json
+{ "command": "to_zero" }
+```
+
+### `set_speed`
+
+`CT+SETSPEED(n);` with `n` in `0`–`127`. Also becomes the default for later
+moves that don't specify an `rpm`.
+
+```json
+{ "command": "set_speed", "grade": 12 }
+```
+
+```json
+{ "speed_grade": 12 }
+```
+
+### `raw`
+
+Power-user passthrough for the parts of the protocol this model doesn't wrap —
+multi-step `CT+START(...)` programs, lighting, the scale. Returns the parsed
+tokens.
+
+```json
+{ "command": "raw", "ct": "CT+GETPN();" }
+```
+
+```json
+{
+  "ok": true,
+  "tokens": [
+    { "kind": "kv", "name": "PN", "value": "MT400RUBL100ProV6", "raw": "PN=MT400RUBL100ProV6" },
+    { "kind": "ok", "name": "", "value": "", "raw": "CR+OK" }
+  ]
+}
+```
+
+A `CR+ERR` reply comes back as data rather than an exception, since probing for
+unsupported commands is a normal use of `raw`:
+
+```json
+{ "ok": false, "error_code": 51, "error": "CT+HEARTBEAT(0); -> CR+ERR=51 (unrecognized command name)" }
+```
+
+`raw` does **not** wait for motion events. If you send something that moves the
+table, poll `get_position` or use the wrapped methods instead.
+
+### Not provided: `sweep`
+
+Stepping N times around a full turn is left to the caller, because the same loop
+has to trigger the camera and that logic doesn't belong in a motor driver. See
+[`scripts/sweep_example.py`](scripts/sweep_example.py).

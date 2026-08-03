@@ -1,0 +1,13 @@
+{
+  "module_name": "comxim",
+  "visibility": "public",
+  "namespace": "brad-grigsby",
+  "language": "python",
+  "resource_type": "component",
+  "resource_subtype": "motor",
+  "model_name": "turntable",
+  "initialize_git": false,
+  "generator_version": "0.1.0",
+  "generated_on": "2026-08-03T17:20:21.265217Z",
+  "module_readme_link": "README.md"
+}

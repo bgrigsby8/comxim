@@ -1,0 +1,29 @@
+{
+  "$schema": "https://dl.viam.dev/module.schema.json",
+  "module_id": "brad-grigsby:comxim",
+  "visibility": "public",
+  "url": "https://github.com/bgrigsby8/comxim",
+  "description": "Control ComXim programmable motorized turntables (MTxRUWSLPro / MTxRUBLPro and other CT-protocol units) over USB serial.",
+  "applications": null,
+  "markdown_link": "README.md",
+  "models": [
+    {
+      "api": "rdk:component:motor",
+      "model": "brad-grigsby:comxim:turntable",
+      "markdown_link": "brad-grigsby_comxim_turntable.md",
+      "short_description": "Position-controlled ComXim turntable over USB serial; moves block until rotation completes."
+    }
+  ],
+  "entrypoint": "dist/main",
+  "first_run": "",
+  "build": {
+    "build": "./build.sh",
+    "setup": "./setup.sh",
+    "path": "dist/archive.tar.gz",
+    "arch": [
+      "linux/amd64",
+      "linux/arm64",
+      "darwin/arm64"
+    ]
+  }
+}
