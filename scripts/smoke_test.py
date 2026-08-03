@@ -13,6 +13,11 @@ It also prints the direction-sign calibration verdict: after zeroing and turning
 90 degrees at direction 0, a negative offset angle means you want
 `"invert_direction": true` in the component config.
 
+**Stop viam-server first.** The module claims the serial port exclusively, and
+two processes on one tty corrupt each other's reads on Linux:
+
+    sudo systemctl stop viam-server
+
 **This moves the turntable.** Clear the platter first. `--no-move` runs only the
 read-only checks.
 """
@@ -78,7 +83,10 @@ def main() -> int:
 
     if not link.is_open:
         print("\nCould not open the port - nothing else can run.")
-        print("On Linux, check that your user is in the `dialout` group:")
+        print("If it's busy, something else holds it (usually viam-server):")
+        print("    sudo lsof /dev/ttyUSB0")
+        print("    sudo systemctl stop viam-server")
+        print("If it's a permission error, join the `dialout` group:")
         print("    sudo usermod -aG dialout $USER   # then log out and back in")
         return 1
 

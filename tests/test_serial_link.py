@@ -314,7 +314,7 @@ def test_retry_after_replug_reopens_without_a_restart(monkeypatch):
         link.close()
 
 
-def test_open_failure_names_the_port(monkeypatch):
+def test_open_failure_names_the_port_and_the_usual_cause(monkeypatch):
     import serial
 
     def boom(**kwargs):
@@ -324,7 +324,51 @@ def test_open_failure_names_the_port(monkeypatch):
     link = SerialLink(path="/dev/ttyUSB9")
     with pytest.raises(CTLinkError) as excinfo:
         link.send("CT();")
-    assert "/dev/ttyUSB9" in str(excinfo.value)
+    message = str(excinfo.value)
+    assert "/dev/ttyUSB9" in message
+    # A busy port is the most common open failure once viam-server is running
+    # the module, so point at it rather than making the user guess.
+    assert "lsof" in message
+
+
+def test_port_is_claimed_exclusively(monkeypatch):
+    """Two readers on one tty silently corrupt each other on Linux; claiming
+    the port turns that into an immediate, legible failure instead."""
+    seen = []
+
+    def factory(**kwargs):
+        seen.append(dict(kwargs))
+        return FakeSerial(responder=echo_ok, **kwargs)
+
+    monkeypatch.setattr(serial_link.serial, "Serial", factory)
+    link = SerialLink(path="/dev/fake")
+    try:
+        link.open()
+        assert seen[0]["exclusive"] is True
+    finally:
+        link.close()
+
+
+def test_open_retries_without_exclusive_where_unsupported(monkeypatch):
+    """`exclusive` is POSIX-only in pyserial - don't refuse to run without it."""
+    seen = []
+
+    def factory(**kwargs):
+        seen.append(dict(kwargs))
+        if "exclusive" in kwargs:
+            raise TypeError("__init__() got an unexpected keyword argument 'exclusive'")
+        return FakeSerial(responder=echo_ok, **kwargs)
+
+    monkeypatch.setattr(serial_link.serial, "Serial", factory)
+    link = SerialLink(path="/dev/fake")
+    try:
+        link.open()
+        assert link.is_open
+        assert len(seen) == 2
+        assert "exclusive" not in seen[1]
+        assert [t.kind for t in link.send("CT();")] == ["ok"]
+    finally:
+        link.close()
 
 
 # ----------------------------------------------------------------------

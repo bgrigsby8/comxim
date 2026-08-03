@@ -14,9 +14,16 @@ Talks to the turntable directly over serial - no viam-server needed:
     ./venv/bin/python scripts/calibrate_speed.py --grades 0,1,3,6,12,25,50,100,127
     ./venv/bin/python scripts/calibrate_speed.py --degrees 180   # faster, less accurate
 
+**Stop viam-server first.** The module claims the serial port exclusively, and
+two processes on one tty corrupt each other's reads on Linux:
+
+    sudo systemctl stop viam-server
+
 **This spins the turntable continuously for several minutes.** Clear the platter.
 The estimated runtime is printed before anything moves, and Ctrl-C stops the
-table cleanly.
+table cleanly. Results are checkpointed to `speed_calibration.json` after every
+grade, and a transient link failure reconnects and retries rather than
+discarding the run.
 
 What it reports per grade:
 
@@ -40,13 +47,27 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 from ct_protocol import EVENT_END, parse_angle  # noqa: E402
-from serial_link import CTError, CTTimeout, SerialLink, parse_kv  # noqa: E402
+from serial_link import (  # noqa: E402
+    CTAborted,
+    CTError,
+    CTLinkError,
+    CTTimeout,
+    SerialLink,
+    parse_kv,
+)
 
-DEFAULT_GRADES = [0, 1, 3, 6, 12, 25, 50, 100, 127]
+# Grade 0 is omitted: the bench unit answers `CR+ERR=81` (parameter out of
+# range) to `CT+SETSPEED(0);`, so the usable floor is 1 despite the protocol
+# doc saying 0-127. Pass --grades to probe it anyway.
+DEFAULT_GRADES = [1, 3, 6, 12, 25, 50, 100, 127]
 
 # Rough per-grade guess used only for the "this will take about N minutes"
 # estimate and for sizing the TB_END timeout. Not used in any result.
 _ASSUMED_WORST_S_PER_REV = 120.0
+
+# Pause before reopening after a link failure, to let a re-enumerating USB
+# device settle.
+_RECONNECT_DELAY_S = 2.0
 
 
 def read_angle(link) -> float:
@@ -79,6 +100,84 @@ def time_one_move(link, degrees: float, timeout: float):
     return time.monotonic() - start
 
 
+def reconnect(link) -> None:
+    """Drop and reopen the port after a link failure, then re-establish state.
+
+    A run is 10+ minutes of continuous rotation; one flaky read shouldn't cost
+    the whole thing. The table may still be spinning from the interrupted
+    measurement, so stop it before carrying on.
+    """
+    link.close()
+    time.sleep(_RECONNECT_DELAY_S)
+    link.open()
+    try:
+        link.send("CT+SETSTOP();")
+    except (CTError, CTTimeout):
+        pass
+    link.send("CT();")
+
+
+def save_partial(results, path) -> None:
+    """Checkpoint after every grade so a crash doesn't discard the run."""
+    if not path:
+        return
+    try:
+        with open(path, "w") as handle:
+            json.dump(results, handle, indent=2)
+    except OSError as exc:
+        print(f"  (could not write {path}: {exc})")
+
+
+def measure_grade(link, grade, degrees, repeats, timeout, attempts):
+    """Measure one grade, retrying through transient link failures.
+
+    Returns a record. A `CR+ERR` from SETSPEED is recorded as a *finding* - it
+    bounds the firmware's usable range - not as a failure to retry.
+    """
+    record = {
+        "grade": grade,
+        "accepted": True,
+        "readback": None,
+        "s_per_rev": None,
+        "errors": [],
+    }
+
+    for attempt in range(1, attempts + 1):
+        try:
+            try:
+                link.send(f"CT+SETSPEED({grade});")
+            except CTError as exc:
+                record["accepted"] = False
+                record["error"] = str(exc)
+                return record
+
+            record["readback"] = probe_getspeed(link)
+
+            durations = [time_one_move(link, degrees, timeout) for _ in range(repeats)]
+            average = sum(durations) / len(durations)
+            s_per_rev = average / (degrees / 360.0)
+
+            record["s_per_rev"] = round(s_per_rev, 2)
+            record["rpm"] = round(60.0 / s_per_rev, 4)
+            record["samples"] = [round(d, 2) for d in durations]
+            return record
+
+        except (CTLinkError, CTTimeout, CTAborted) as exc:
+            record["errors"].append(f"attempt {attempt}: {exc}")
+            if attempt >= attempts:
+                record["failed"] = str(exc)
+                return record
+            print(f"  grade {grade}: {type(exc).__name__}, reconnecting and retrying...")
+            try:
+                reconnect(link)
+            except Exception as reconnect_exc:
+                record["errors"].append(f"reconnect failed: {reconnect_exc}")
+                record["failed"] = str(reconnect_exc)
+                return record
+
+    return record  # pragma: no cover - loop always returns
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", help="serial device; auto-detected if omitted")
@@ -98,6 +197,17 @@ def main() -> int:
     )
     parser.add_argument(
         "--repeats", type=int, default=1, help="measurements per grade; results are averaged"
+    )
+    parser.add_argument(
+        "--attempts",
+        type=int,
+        default=3,
+        help="tries per grade before giving up on it, reconnecting between tries",
+    )
+    parser.add_argument(
+        "--output",
+        default="speed_calibration.json",
+        help="checkpoint file written after every grade; empty string disables",
     )
     parser.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
     args = parser.parse_args()
@@ -129,6 +239,7 @@ def main() -> int:
     motion_timeout = max(60.0, revolutions * _ASSUMED_WORST_S_PER_REV * 3)
 
     results = []
+    interrupted = False
     try:
         link.open()
         link.send("CT();")
@@ -141,67 +252,85 @@ def main() -> int:
         print("-" * len(header))
 
         for grade in grades:
-            record = {"grade": grade, "accepted": True, "readback": None, "s_per_rev": None}
-
-            try:
-                link.send(f"CT+SETSPEED({grade});")
-            except CTError as exc:
-                # A rejected grade is a real finding: it bounds the usable range.
-                record["accepted"] = False
-                record["error"] = str(exc)
-                results.append(record)
-                print(f"{grade:>6}  {'CR+ERR':>9}  {'-':>9}  {'-':>8}  {'-':>6}   {exc}")
-                continue
-
-            record["readback"] = probe_getspeed(link)
-
-            durations = []
-            for _ in range(args.repeats):
-                durations.append(time_one_move(link, args.degrees, motion_timeout))
-
-            average = sum(durations) / len(durations)
-            s_per_rev = average / revolutions
-            record["s_per_rev"] = round(s_per_rev, 2)
-            record["rpm"] = round(60.0 / s_per_rev, 4)
-            record["samples"] = [round(d, 2) for d in durations]
+            record = measure_grade(
+                link, grade, args.degrees, args.repeats, motion_timeout, args.attempts
+            )
             results.append(record)
+            # Checkpoint immediately: this run is long enough that losing it to
+            # a flaky cable on the last grade would be genuinely annoying.
+            save_partial(results, args.output)
 
             readback = "-" if record["readback"] is None else str(record["readback"])
-            print(
-                f"{grade:>6}  {'yes':>9}  {readback:>9}  "
-                f"{s_per_rev:>8.1f}  {record['rpm']:>6.2f}"
-            )
+            if not record["accepted"]:
+                print(
+                    f"{grade:>6}  {'CR+ERR':>9}  {'-':>9}  {'-':>8}  {'-':>6}   "
+                    f"{record['error']}"
+                )
+            elif record["s_per_rev"] is None:
+                print(
+                    f"{grade:>6}  {'yes':>9}  {readback:>9}  {'FAILED':>8}  {'-':>6}   "
+                    f"{record.get('failed', 'no measurement')}"
+                )
+            else:
+                print(
+                    f"{grade:>6}  {'yes':>9}  {readback:>9}  "
+                    f"{record['s_per_rev']:>8.1f}  {record['rpm']:>6.2f}"
+                )
 
     except KeyboardInterrupt:
+        interrupted = True
         print("\ninterrupted - stopping the turntable")
         try:
             link.send("CT+SETSTOP();")
+        except Exception:
+            pass
         finally:
             link.abort_waits()
-        return 130
     except Exception as exc:
-        print(f"\nfailed: {type(exc).__name__}: {exc}")
-        return 1
+        # Still report: partial data from a run that died on grade 7 of 8 is
+        # worth far more than a bare traceback.
+        print(f"\nrun aborted: {type(exc).__name__}: {exc}")
     finally:
         link.close()
 
-    return report(results)
+    if args.output and results:
+        print(f"\nraw results saved to {args.output}")
+    status = report(results)
+    return 130 if interrupted else status
 
 
 def report(results) -> int:
-    measured = [r for r in results if r["s_per_rev"] is not None]
-    rejected = [r for r in results if not r["accepted"]]
+    if not results:
+        print("\nNo grades were measured.")
+        return 1
+
+    measured = [r for r in results if r.get("s_per_rev") is not None]
+    rejected = [r for r in results if not r.get("accepted", True)]
+    failed = [r for r in results if r.get("accepted", True) and r.get("s_per_rev") is None]
+    attempted = {r["grade"] for r in results}
 
     print()
     if rejected:
+        grades = ", ".join(str(r["grade"]) for r in rejected)
         print(
-            f"{len(rejected)} grade(s) rejected by the firmware: "
-            f"{', '.join(str(r['grade']) for r in rejected)}. The usable range is "
-            "narrower than 0-127; clamp to it in the module."
+            f"{len(rejected)} grade(s) rejected by the firmware: {grades}. The usable "
+            "range is narrower than the documented 0-127; clamp _MIN_SPEED_GRADE / "
+            "_MAX_SPEED_GRADE in src/models/turntable.py to match."
+        )
+    if failed:
+        # Explicit, because a silently short table would read as "the curve
+        # only covers these grades" rather than "the run lost some".
+        grades = ", ".join(str(r["grade"]) for r in failed)
+        print(
+            f"{len(failed)} grade(s) accepted but not measured (link failures): {grades}. "
+            "Re-run with --grades limited to those to fill the gaps."
         )
 
     if len(measured) < 2:
-        print("Not enough measurements to characterise the curve.")
+        print(
+            f"Only {len(measured)} of {len(attempted)} grade(s) produced a measurement - "
+            "not enough to characterise the curve."
+        )
         return 1
 
     fastest = min(measured, key=lambda r: r["s_per_rev"])

@@ -87,12 +87,32 @@ don't, `go_to` will drive the long way round or oscillate. One-time check:
 together, so afterwards positive revolutions always mean one consistent physical
 direction.
 
+## Running the bench scripts
+
+The module claims the serial port exclusively (`exclusive=True`), because Linux
+otherwise lets two processes open the same tty and silently steal bytes from
+each other — which surfaces as `device reports readiness to read but returned no
+data` and looks exactly like an unplug. **Stop viam-server before running
+`smoke_test.py` or `calibrate_speed.py`:**
+
+```bash
+sudo systemctl stop viam-server
+# ... run the script ...
+sudo systemctl start viam-server
+```
+
+If a script can't open the port, `sudo lsof /dev/ttyUSB0` will name whatever is
+holding it.
+
 ## Speed calibration (recommended, once per unit)
 
 **A higher speed grade turns the table more slowly.** On the bench unit, grade
 127 took 77 s/rev while grade 6 took 42 s/rev. The grade behaves like a step
 period rather than a rate, and not a linear one — 21× the grade produced only
 1.8× the period — so there's nothing to derive analytically.
+
+The usable range is also narrower than documented: `CT+SETSPEED(0);` answers
+`CR+ERR=81` (parameter out of range), so grades start at **1**, not 0.
 
 The module therefore maps the motor API's `rpm` argument through a measured
 lookup table (`_SPEED_CURVE` in `src/models/turntable.py`), which ships seeded
@@ -102,10 +122,11 @@ from only those two points. To fit your unit:
 ./venv/bin/python scripts/calibrate_speed.py
 ```
 
-It times a revolution at a spread of grades, reports whether the firmware
-rejects any of them (which would mean the usable range is narrower than
-`0`–`127`), warns if the curve is non-monotonic, and prints a paste-ready
-`_SPEED_CURVE` block. Budget about ten minutes of continuous rotation.
+It times a revolution at a spread of grades, reports which grades the firmware
+rejects, warns if the curve is non-monotonic, and prints a paste-ready
+`_SPEED_CURVE` block. Budget about ten minutes of continuous rotation. It
+checkpoints to `speed_calibration.json` after every grade and reconnects through
+transient link failures, so a flaky cable doesn't cost you the whole run.
 
 Until then, `rpm` is interpolated between two points and clamped outside them;
 `speed_grade` and `extra={"speed_grade": n}` pass straight through to the
@@ -152,6 +173,10 @@ surprising if you go poking at the port with `screen` or `miniterm`.
   programmable series logs a warning but is not rejected; the CT protocol is
   shared, though older units may answer `CR+ERR=40` (unsupported) to some
   commands.
+- **The speed grade runs backwards, and 0 is illegal.** Higher grade = slower
+  (grade 127 is 77 s/rev; grade 6 is 42 s/rev), and `CT+SETSPEED(0);` answers
+  `CR+ERR=81` even though the protocol doc says the range is 0–127. The module
+  clamps to 1–127 and maps `rpm` through a measured table.
 - **`set_power` and `set_rpm` are not supported.** Both mean open-loop
   continuous rotation, which isn't what this hardware does. They raise with a
   message pointing at `go_to`/`go_for`.

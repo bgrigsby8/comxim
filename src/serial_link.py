@@ -161,21 +161,43 @@ class SerialLink:
             self._teardown()
             path = self._configured_path or find_port()
 
+            settings = dict(
+                port=path,
+                baudrate=self._baud_rate,
+                bytesize=serial.EIGHTBITS,
+                parity=serial.PARITY_NONE,
+                stopbits=serial.STOPBITS_ONE,
+                timeout=_READ_TIMEOUT_S,
+                write_timeout=2.0,
+                rtscts=False,
+                dsrdtr=False,
+                xonxoff=False,
+                # Linux does not lock serial ports by default, so a second
+                # process (viam-server still running the module, a stray
+                # miniterm) can open the same tty and the two readers silently
+                # steal bytes from each other. That shows up as
+                # "device reports readiness to read but returned no data",
+                # which reads like an unplug and isn't. Claiming the port makes
+                # the *second* opener fail immediately and say so.
+                exclusive=True,
+            )
+
             try:
-                self._ser = serial.Serial(
-                    port=path,
-                    baudrate=self._baud_rate,
-                    bytesize=serial.EIGHTBITS,
-                    parity=serial.PARITY_NONE,
-                    stopbits=serial.STOPBITS_ONE,
-                    timeout=_READ_TIMEOUT_S,
-                    write_timeout=2.0,
-                    rtscts=False,
-                    dsrdtr=False,
-                    xonxoff=False,
-                )
+                self._ser = serial.Serial(**settings)
+            except TypeError:
+                # `exclusive` is POSIX-only in pyserial; fall back rather than
+                # refuse to run on a platform that doesn't support it.
+                settings.pop("exclusive")
+                try:
+                    self._ser = serial.Serial(**settings)
+                except (serial.SerialException, OSError) as exc:
+                    raise CTLinkError(f"could not open {path}: {exc}") from exc
             except (serial.SerialException, OSError) as exc:
-                raise CTLinkError(f"could not open {path}: {exc}") from exc
+                raise CTLinkError(
+                    f"could not open {path}: {exc}. If this says the port is busy, "
+                    "another process holds it - check `sudo lsof " + path + "` "
+                    "(viam-server running this module is the usual one)."
+                ) from exc
 
             self.port_path = path
             self._closing = False
@@ -300,8 +322,11 @@ class SerialLink:
         """Raise if the reader reported the port dead. Callers hold _cond."""
         if self._error:
             raise CTLinkError(
-                f"{self._error}. Check the USB cable; the next call will try to reopen "
-                "the port."
+                f"{self._error}. Either the device went away (check the USB cable and "
+                "`dmesg` for a ch341-uart disconnect) or another process is reading the "
+                "same port (`sudo lsof {path}`). The next call will try to reopen it.".format(
+                    path=self.port_path or "/dev/ttyUSB0"
+                )
             )
 
     # ------------------------------------------------------------------

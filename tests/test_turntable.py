@@ -192,6 +192,9 @@ def test_validate_config_accepts_an_empty_config():
         ({"serial_path": ""}, "non-empty string"),
         ({"speed_grade": 128}, "speed_grade"),
         ({"speed_grade": -1}, "speed_grade"),
+        # The firmware answers CR+ERR=81 to CT+SETSPEED(0); despite the
+        # protocol doc claiming 0-127, so the floor is 1.
+        ({"speed_grade": 0}, "speed_grade"),
         ({"baud_rate": 0}, "baud_rate"),
         ({"command_timeout_s": 0}, "command_timeout_s"),
         ({"motion_timeout_s": -5}, "motion_timeout_s"),
@@ -560,6 +563,28 @@ def test_rpm_and_grade_lookups_are_consistent():
         assert turntable_mod.grade_for_rpm(rpm) == grade
 
 
+async def test_rpm_never_selects_a_grade_the_firmware_rejects(monkeypatch):
+    """Grade 0 answers CR+ERR=81, so the rpm mapping must never produce it -
+    however the curve is replaced."""
+
+    class Strict(FakeDevice):
+        def __call__(self, device, command):
+            if "SETSPEED(0)" in command:
+                self.commands.append(command)
+                device.push(b"CR+ERR=81;")
+                return
+            super().__call__(device, command)
+
+    turntable, device = make_turntable(monkeypatch, device=Strict())
+    try:
+        for rpm in (0.001, 0.5, 1.0, 1.5, 10.0, 1000.0):
+            await turntable.go_for(rpm, 0.02)
+            assert turntable_mod._MIN_SPEED_GRADE <= device.speed_grade
+            assert device.speed_grade <= turntable_mod._MAX_SPEED_GRADE
+    finally:
+        await turntable.close()
+
+
 def test_rpm_lookup_clamps_instead_of_extrapolating():
     """Past the ends of the curve we know nothing, so don't invent values."""
     grades = [grade for grade, _ in turntable_mod._SPEED_CURVE]
@@ -647,7 +672,7 @@ async def test_do_command_set_speed(monkeypatch):
         await turntable.close()
 
 
-@pytest.mark.parametrize("grade", [-1, 128, "fast", None])
+@pytest.mark.parametrize("grade", [-1, 0, 128, "fast", None])
 async def test_do_command_set_speed_rejects_bad_grades(monkeypatch, grade):
     turntable, _ = make_turntable(monkeypatch)
     try:

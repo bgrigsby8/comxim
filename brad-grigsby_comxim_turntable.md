@@ -30,7 +30,7 @@ All attributes are optional. The defaults are the values verified on a
 |---|---|---|---|---|
 | `serial_path` | string | Optional | auto-detect | Serial device, e.g. `/dev/ttyUSB0`. If omitted, the module looks for a CH340 bridge by USB ID (`1a86:7523`) and otherwise takes the first `ttyUSB`/`ttyACM` port. Set it explicitly when more than one USB-serial device is attached. |
 | `baud_rate` | int | Optional | `115200` | Serial baud rate. The hardware is 115200 8N1 with no flow control; there is rarely a reason to change this. |
-| `speed_grade` | int | Optional | `5` | Default rotation speed, `0`–`127`. Applied at startup and used by moves that don't specify an `rpm`. **A higher grade is slower** — see [Speed selection](#speed-selection). |
+| `speed_grade` | int | Optional | `5` | Default rotation speed, `1`–`127` (the firmware rejects `0` with `CR+ERR=81`, despite the protocol doc saying `0`–`127`). Applied at startup and used by moves that don't specify an `rpm`. **A higher grade is slower** — see [Speed selection](#speed-selection). |
 | `invert_direction` | bool | Optional | `false` | Set `true` if direction `0` decreases the reported offset angle on your unit. See the calibration procedure in the [README](README.md#direction-sign-calibration-do-this-once-per-unit). |
 | `command_timeout_s` | float | Optional | `3.0` | How long to wait for a `CR+OK`/`CR+ERR` acknowledgement. Not a motion timeout. |
 | `motion_timeout_s` | float | Optional | `120.0` | Ceiling on waiting for the `TB_END` motion-complete event. A move returns as soon as the event arrives, so this only bounds a jam or a lost event. A full revolution at the slowest measured grade is about 77 s. |
@@ -59,7 +59,7 @@ direction sign.
 | `reset_zero_position(offset)` | `CT+SETZERO();` — makes the current position the new zero. A non-zero `offset` raises `NotImplementedError`; the hardware can only zero where it stands. |
 | `stop()` | `CT+SETSTOP();`. Works while another call is blocked mid-move: the blocked `go_to`/`go_for` raises `CTAborted` rather than returning as if it had arrived. |
 | `is_moving()` | Whether a move is in flight, tracked from the `TURNSINGLE` acknowledgement to `TB_END`. |
-| `is_powered()` | `(is_moving, speed_grade / 127)`. The hardware has no duty-cycle concept, so the fraction reports the configured grade, not measured load. |
+| `is_powered()` | `(is_moving, fraction)`. The hardware has no duty-cycle concept, so the fraction is the current speed relative to the fastest measured grade — not `grade / 127`, which would be inverted. |
 | `get_properties()` | `position_reporting: true`. |
 | `set_power(power)` | **Not supported** — raises. Open-loop continuous rotation isn't what this hardware does. |
 | `set_rpm(rpm)` | **Not supported** — raises. Use `go_for` with a bounded distance. |
@@ -101,7 +101,7 @@ paste-ready `_SPEED_CURVE` block.
 
 Precedence for a single move, highest first:
 
-1. `extra={"speed_grade": n}` — exact, `0`–`127`, no interpolation.
+1. `extra={"speed_grade": n}` — exact, `1`–`127`, no interpolation.
 2. A positive `rpm` argument — looked up against the measured curve.
 3. The configured `speed_grade`.
 
@@ -147,7 +147,7 @@ delta.
 
 ### `set_speed`
 
-`CT+SETSPEED(n);` with `n` in `0`–`127`. Also becomes the default for later
+`CT+SETSPEED(n);` with `n` in `1`–`127`. Also becomes the default for later
 moves that don't specify an `rpm`.
 
 ```json

@@ -72,7 +72,13 @@ from ct_protocol import EVENT_END, parse_angle, shortest_delta_deg
 from serial_link import CTError, SerialLink, parse_kv
 
 # The hardware's speed parameter is a bare grade, not a physical unit.
-_MIN_SPEED_GRADE = 0
+#
+# The protocol doc says 0-127, but the bench unit rejects 0:
+# `CT+SETSPEED(0);` -> `CR+ERR=81` (parameter out of range). The real floor is 1.
+# The ceiling is still unverified - scripts/calibrate_speed.py reports which
+# grades the firmware accepts, so tighten this if 127 turns out to be rejected
+# or silently clamped too.
+_MIN_SPEED_GRADE = 1
 _MAX_SPEED_GRADE = 127
 
 # Moves smaller than this are dropped rather than sent. The mechanism's own
