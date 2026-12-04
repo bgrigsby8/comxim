@@ -409,3 +409,13 @@ def test_find_port_error_lists_what_it_did_see(monkeypatch):
         find_port()
     assert "/dev/cu.Bluetooth-Incoming-Port" in str(excinfo.value)
     assert "serial_path" in str(excinfo.value)
+
+
+def test_garbled_ack_completes_the_command(monkeypatch):
+    # CONSULT-2305: `CR+OKG` instead of `CR+OK;` must not time the command out.
+    link, _ = make_link(responder=lambda device, command: device.push(b"CR+OKG;"), monkeypatch=monkeypatch)
+    try:
+        tokens = link.send("CT+TURNSINGLE(1,10.00);")
+        assert [t.kind for t in tokens] == ["ok"]
+    finally:
+        link.close()

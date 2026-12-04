@@ -58,7 +58,11 @@ _IMPLICIT_BOUNDARY = re.compile(r"(?<=.)(?=CR\+)")
 
 _ERR_RE = re.compile(r"^CR\+ERR\s*=\s*(\d+)", re.IGNORECASE)
 _EVENT_RE = re.compile(r"^CR\+EVENT\s*=\s*(\S+?)\s*$", re.IGNORECASE)
-_OK_RE = re.compile(r"^CR\+OK\b", re.IGNORECASE)
+# No `\b` after OK on purpose: the rig has logged the ACK arriving as `CR+OKG`
+# (one stray byte where the `;` should be, CONSULT-2305). With a word boundary
+# that classified as OTHER, and a command the turntable had accepted timed out.
+# No documented response starts with `CR+OK` other than the ACK itself.
+_OK_RE = re.compile(r"^CR\+OK", re.IGNORECASE)
 _KV_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_]*)\s*=\s*(.*)$")
 
 # Pulls the number out of `OffsetAngle= -146.55°°`, ignoring the trailing

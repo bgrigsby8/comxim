@@ -255,3 +255,11 @@ def test_shortest_delta_is_always_within_half_a_turn(current, target):
     assert (current + delta - target) % 360.0 == pytest.approx(0.0, abs=1e-9) or (
         current + delta - target
     ) % 360.0 == pytest.approx(360.0, abs=1e-9)
+
+
+def test_ack_with_a_stray_trailing_byte_is_still_an_ack():
+    # Seen on the rig 2026-12-03 (CONSULT-2305): the ACK for a TURNSINGLE came
+    # back as `CR+OKG`, the command timed out and the sweep failed.
+    tokens = tokenize(b"CR+OKG;")
+    assert kinds(tokens) == [OK]
+    assert tokens[0].raw == "CR+OKG"

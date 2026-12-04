@@ -380,6 +380,11 @@ class SerialLink:
                     token = self._responses.pop(0)
                     collected.append(token)
                     if token.kind == OK:
+                        if self._log and token.raw.upper() != "CR+OK":
+                            self._log.warning(
+                                f"turntable ACK for {command!r} arrived garbled as "
+                                f"{token.raw!r}; treating it as CR+OK"
+                            )
                         if self._log:
                             self._log.debug(f"<- {[t.raw for t in collected]}")
                         return collected
