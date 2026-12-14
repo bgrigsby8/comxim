@@ -263,3 +263,23 @@ def test_ack_with_a_stray_trailing_byte_is_still_an_ack():
     tokens = tokenize(b"CR+OKG;")
     assert kinds(tokens) == [OK]
     assert tokens[0].raw == "CR+OKG"
+
+
+def test_flush_ends_a_reply_whose_terminator_never_came():
+    # CONSULT-2377: the `;` after the ACK arrived as a stray byte (or not at
+    # all), so the ACK sat in the buffer and fused onto the next reply.
+    tokenizer = Tokenizer()
+    tokens = tokenizer.feed(b"OffsetAngle= -146.55\xb0\xb0\r\nCR+OKG")
+    assert kinds(tokens) == [KV]
+    assert tokenizer.pending == "CR+OKG"
+
+    assert kinds(tokenizer.flush()) == [OK]
+    assert tokenizer.pending == ""
+
+    # The next reply parses on its own.
+    tokens = tokenizer.feed(b"OffsetAngle= 10.00\xb0\xb0\r\nCR+OK;")
+    assert kinds(tokens) == [KV, OK]
+
+
+def test_flush_with_nothing_held_returns_nothing():
+    assert Tokenizer().flush() == []

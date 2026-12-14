@@ -437,3 +437,99 @@ def test_garbled_ack_completes_the_command(monkeypatch):
         assert [t.kind for t in tokens] == ["ok"]
     finally:
         link.close()
+
+
+# ----------------------------------------------------------------------
+# Replies that lose their final `;` (CONSULT-2377)
+# ----------------------------------------------------------------------
+
+
+class ListLogger:
+    """Collects warnings so a test can read what the link reported."""
+
+    def __init__(self):
+        self.warnings = []
+
+    def warning(self, message):
+        self.warnings.append(message)
+
+    def debug(self, message):
+        pass
+
+    info = error = debug
+
+
+class UnterminatedOnce:
+    """Answers the first GETOFFSETANGLE with the ACK's `;` replaced by `ending`,
+    and everything after that normally."""
+
+    def __init__(self, ending):
+        self.ending = ending
+        self.damaged = False
+
+    def __call__(self, device, command):
+        if "GETOFFSETANGLE" in command and not self.damaged:
+            self.damaged = True
+            device.push(b"OffsetAngle= -146.55\xb0\xb0\r\nCR+OK" + self.ending)
+        else:
+            echo_ok(device, command)
+
+
+@pytest.mark.parametrize("ending", [b"G", b""])
+def test_reply_without_its_terminator_completes_once_the_line_is_quiet(monkeypatch, ending):
+    logger = ListLogger()
+    link, _ = make_link(responder=UnterminatedOnce(ending), monkeypatch=monkeypatch, logger=logger)
+    try:
+        started = time.monotonic()
+        values = parse_kv(link.send("CT+GETOFFSETANGLE();"))
+        # Well inside the 2s command timeout, heartbeats arriving throughout.
+        assert time.monotonic() - started < 1.5
+        assert values["offsetangle"].startswith("-146.55")
+
+        # The leftover is gone: the next reply is read on its own.
+        values = parse_kv(link.send("CT+GETOFFSETANGLE();"))
+        assert values["offsetangle"].startswith("-146.55")
+
+        assert link.stats()["unterminated_replies"] == 1
+        assert link.stats()["timeouts"] == 0
+    finally:
+        link.close()
+
+    report = next(w for w in logger.warnings if "without a terminator" in w)
+    # The warning carries the raw bytes, so the log shows what really arrived.
+    assert "OffsetAngle= -146.55" in report
+    assert "seconds ago, raw" in report
+
+
+def test_a_token_still_arriving_is_not_cut_short(monkeypatch):
+    # A reply split across two reads a moment apart is one reply, not two.
+    def split_reply(device, command):
+        device.push(b"PN=MT400RU")
+        device.push_later(b"BL100ProV6;CR+OK;", 0.1)
+
+    link, _ = make_link(responder=split_reply, monkeypatch=monkeypatch)
+    try:
+        assert parse_kv(link.send("CT+GETPN();"))["pn"] == "MT400RUBL100ProV6"
+        assert link.stats()["unterminated_replies"] == 0
+    finally:
+        link.close()
+
+
+def test_timeout_warning_shows_what_the_turntable_sent(monkeypatch):
+    logger = ListLogger()
+    link, _ = make_link(
+        responder=lambda device, command: device.push(b"Nonsense;"),
+        monkeypatch=monkeypatch,
+        logger=logger,
+    )
+    try:
+        with pytest.raises(CTTimeout):
+            link.send("CT();", timeout=0.3)
+        assert link.stats()["timeouts"] == 1
+        assert link.stats()["unrecognized_tokens"] == 1
+    finally:
+        link.close()
+
+    assert any("unrecognized" in w and "Nonsense" in w for w in logger.warnings)
+    timeout = next(w for w in logger.warnings if "no CR+OK/CR+ERR" in w)
+    assert "Nonsense" in timeout and "seconds ago, raw" in timeout
