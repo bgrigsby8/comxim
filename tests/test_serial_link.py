@@ -123,15 +123,22 @@ def test_heartbeat_storm_does_not_desync_over_many_commands(monkeypatch):
 
 def test_late_reply_to_a_timed_out_command_is_not_misattributed(monkeypatch):
     """A stale response must not be handed to the *next* command."""
-    link, device = make_link(responder=None, monkeypatch=monkeypatch)
+
+    def responder(device, command):
+        # Silent for GETPN; GETFWV is answered when it is written. (Pushing the
+        # FWV reply before calling send() raced the reader thread: if it was
+        # read first, send() discarded it as stale and the test timed out.)
+        if "GETFWV" in command:
+            device.push(b"FWV=FW V2R05C02;CR+OK;")
+
+    link, device = make_link(responder=responder, monkeypatch=monkeypatch)
     try:
         with pytest.raises(CTTimeout):
             link.send("CT+GETPN();", timeout=0.2)
 
-        # The device finally answers the old command, then the new one.
+        # The device finally answers the old command.
         device.push(b"PN=STALE;CR+OK;")
         time.sleep(0.1)
-        device.push(b"FWV=FW V2R05C02;CR+OK;")
 
         values = parse_kv(link.send("CT+GETFWV();", timeout=1.0))
         assert "pn" not in values
@@ -228,6 +235,8 @@ def test_position_is_readable_while_a_move_is_in_flight(monkeypatch):
 
         time.sleep(0.1)
         assert parse_kv(link.send("CT+GETOFFSETANGLE();"))["offsetangle"].startswith("45.00")
+        # ...and came back before TB_END, not after queueing behind the wait.
+        assert waiter.is_alive()
 
         waiter.join(timeout=5.0)
         assert not waiter.is_alive()
@@ -312,6 +321,15 @@ def test_retry_after_replug_reopens_without_a_restart(monkeypatch):
         assert [t.kind for t in link.send("CT();")] == ["ok"]
     finally:
         link.close()
+
+
+def test_close_releases_the_port(monkeypatch):
+    """The port is claimed exclusively, so a link that kept it after close()
+    would lock out the next open."""
+    link, device = make_link(responder=echo_ok, monkeypatch=monkeypatch)
+    link.close()
+    assert not device.is_open
+    assert not link.is_open
 
 
 def test_open_failure_names_the_port_and_the_usual_cause(monkeypatch):

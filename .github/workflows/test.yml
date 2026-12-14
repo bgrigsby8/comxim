@@ -1,0 +1,28 @@
+name: test
+
+# The suite needs no turntable: it runs the real tokenizer, SerialLink and
+# Turntable against the simulated device in tests/fake_serial.py. Publishing
+# stays in deploy.yml (tags only), which does not run the tests.
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install dependencies
+        run: |
+          python -m pip install -U pip
+          pip install -r requirements.txt -r requirements-dev.txt
+      - name: Compile-check every source file
+        run: python -m compileall -q src tests scripts
+      - name: Run the test suite
+        run: python -m pytest -q

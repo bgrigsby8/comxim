@@ -66,7 +66,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", help="serial device; auto-detected if omitted")
     parser.add_argument("--baud", type=int, default=115200)
-    parser.add_argument("--speed", type=int, default=5, help="speed grade, 0-127")
+    parser.add_argument("--speed", type=int, default=5, help="speed grade, 1-127")
     parser.add_argument("--angle", type=float, default=90.0, help="test move, degrees")
     parser.add_argument(
         "--motion-timeout", type=float, default=120.0, help="ceiling on TB_END waits"

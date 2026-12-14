@@ -11,6 +11,7 @@ behaviour comes out identical.
 """
 
 import asyncio
+import re
 import threading
 import time
 
@@ -18,7 +19,7 @@ import models.turntable as turntable_mod
 import pytest
 import serial_link
 from fake_serial import FakeSerial
-from serial_link import CTAborted
+from serial_link import CTAborted, CTLinkError
 from viam.components.motor import Motor
 from viam.proto.app.robot import ComponentConfig
 from viam.utils import dict_to_struct
@@ -151,8 +152,38 @@ async def test_configure_survives_a_missing_device(monkeypatch):
     )
     turntable = Turntable.new(config, {})  # does not raise
     try:
-        with pytest.raises(Exception):
+        with pytest.raises(CTLinkError):
             await turntable.get_position()
+    finally:
+        await turntable.close()
+
+
+async def test_first_call_after_the_device_appears_runs_the_handshake(monkeypatch):
+    """The other half of "will retry on first use": once the port opens, the
+    first request does the whole handshake - stop included - not just its own
+    command."""
+    import serial
+
+    def boom(**kwargs):
+        raise serial.SerialException("No such file or directory")
+
+    monkeypatch.setattr(serial_link.serial, "Serial", boom)
+    config = ComponentConfig(
+        name="turntable",
+        attributes=dict_to_struct({"serial_path": "/dev/fake", "speed_grade": 9}),
+    )
+    turntable = Turntable.new(config, {})
+
+    device = FakeDevice(angle=90.0)
+    monkeypatch.setattr(
+        serial_link.serial,
+        "Serial",
+        lambda **kwargs: FakeSerial(responder=device, **kwargs),
+    )
+    try:
+        assert await turntable.get_position() == pytest.approx(0.25)
+        assert device.commands[:2] == ["CT();", "CT+SETSTOP();"]
+        assert device.speed_grade == 9
     finally:
         await turntable.close()
 
@@ -267,14 +298,14 @@ async def test_go_to_blocks_until_the_table_actually_stops(monkeypatch):
 
 
 async def test_go_to_takes_the_short_way_round(monkeypatch):
-    """350 -> 10 is a 20 degree nudge, not a 340 degree unwind."""
+    """10 -> 350 is a 20 degree nudge back, not a 340 degree unwind."""
     turntable, device = make_turntable(monkeypatch)
-    device.angle = -10.0  # i.e. 350
+    device.angle = 10.0
     try:
-        await turntable.go_to(0, 20.0 / 360.0)
+        await turntable.go_to(0, 350.0 / 360.0)
         turns = [c for c in device.commands if "TURNSINGLE" in c]
-        assert turns == ["CT+TURNSINGLE(0,30.00);"]
-        assert device.angle == pytest.approx(20.0)
+        assert turns == ["CT+TURNSINGLE(1,20.00);"]
+        assert device.angle == pytest.approx(-10.0)  # i.e. 350
     finally:
         await turntable.close()
 
@@ -476,7 +507,10 @@ async def test_stop_interrupts_an_in_flight_go_to(monkeypatch):
         # Acceptance criterion: the caller is released within ~1s.
         assert time.monotonic() - start < 1.0
 
-        assert any("SETSTOP" in c for c in device.commands)
+        # Not just "a SETSTOP was sent": the handshake sends one at connect, so
+        # look for the one that follows the move.
+        turn = device.commands.index("CT+TURNSINGLE(0,360.00);")
+        assert "CT+SETSTOP();" in device.commands[turn + 1 :]
         assert await turntable.is_moving() is False
     finally:
         await turntable.close()
@@ -809,12 +843,18 @@ async def test_do_command_get_info(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "command", [{}, {"command": 5}, {"command": "sweep"}, {"command": "raw"}]
+    "command,fragment",
+    [
+        ({}, "Supported: get_info"),
+        ({"command": 5}, "Supported: get_info"),
+        ({"command": "sweep"}, "Supported: get_info"),
+        ({"command": "raw"}, "CT+GETPN();"),
+    ],
 )
-async def test_do_command_rejects_bad_input_with_guidance(monkeypatch, command):
+async def test_do_command_rejects_bad_input_with_guidance(monkeypatch, command, fragment):
     turntable, _ = make_turntable(monkeypatch)
     try:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=re.escape(fragment)):
             await turntable.do_command(command)
     finally:
         await turntable.close()
