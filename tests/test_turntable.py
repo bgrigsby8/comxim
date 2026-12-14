@@ -804,6 +804,8 @@ async def test_do_command_get_info(monkeypatch):
         assert info["speed_grade"] == 11
         assert info["invert_direction"] is False
         assert info["is_moving"] is False
+        assert info["link_stats"]["commands"] > 0
+        assert info["link_stats"]["timeouts"] == 0
     finally:
         await turntable.close()
 
@@ -816,5 +818,42 @@ async def test_do_command_rejects_bad_input_with_guidance(monkeypatch, command):
     try:
         with pytest.raises(ValueError):
             await turntable.do_command(command)
+    finally:
+        await turntable.close()
+
+
+class DamagedAngleReplies(FakeDevice):
+    """A turntable whose next `damaged` position replies carry no angle."""
+
+    def __init__(self, damaged, **kwargs):
+        super().__init__(**kwargs)
+        self.damaged = damaged
+
+    def __call__(self, device, command):
+        if "GETOFFSETANGLE" in command and self.damaged > 0:
+            self.damaged -= 1
+            self.commands.append(command)
+            device.push(b"CR+OK;")
+            return
+        super().__call__(device, command)
+
+
+async def test_get_position_asks_again_after_one_damaged_reply(monkeypatch):
+    # CONSULT-2377: one bad reply must not read as "turntable offline".
+    device = DamagedAngleReplies(damaged=1, angle=90.0)
+    turntable, _ = make_turntable(monkeypatch, device)
+    try:
+        assert await turntable.get_position() == pytest.approx(0.25)
+        assert device.commands.count("CT+GETOFFSETANGLE();") == 2
+    finally:
+        await turntable.close()
+
+
+async def test_get_position_gives_up_after_two_damaged_replies(monkeypatch):
+    device = DamagedAngleReplies(damaged=2, angle=90.0)
+    turntable, _ = make_turntable(monkeypatch, device)
+    try:
+        with pytest.raises(RuntimeError, match="no OffsetAngle"):
+            await turntable.get_position()
     finally:
         await turntable.close()

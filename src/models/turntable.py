@@ -35,7 +35,9 @@ DoCommand extras, for the protocol features the motor API has no room for:
 
     {"command": "get_info"}
         -> cached part number and firmware version, the live offset angle in
-           degrees, current position in revolutions, port path, speed grade.
+           degrees, current position in revolutions, port path, speed grade,
+           and `link_stats`: counts of commands sent and of replies that timed
+           out or arrived damaged since the module started.
 
     {"command": "to_zero"}
         -> `CT+TOZERO();`, blocking until motion completes. Distinct from
@@ -72,7 +74,7 @@ from viam.resource.types import Model, ModelFamily
 from viam.utils import ValueTypes, struct_to_dict
 
 from ct_protocol import EVENT_END, parse_angle, shortest_delta_deg
-from serial_link import CTError, SerialLink, parse_kv
+from serial_link import CTError, CTTimeout, SerialLink, parse_kv
 
 # The hardware's speed parameter is a bare grade, not a physical unit.
 #
@@ -397,12 +399,22 @@ class Turntable(Motor, EasyResource):
         which is what makes progress logging during a long move possible.
         """
         self._ensure_ready()
-        values = parse_kv(self._link.send("CT+GETOFFSETANGLE();"))
-        raw = values.get("offsetangle")
+        try:
+            return self._query_angle_deg()
+        except (CTTimeout, RuntimeError, ValueError) as exc:
+            # A reply that arrived damaged says nothing about the turntable,
+            # and asking again is free: this only reads. Moves are never
+            # retried this way.
+            self.logger.warning(f"turntable position read failed ({exc}); asking once more")
+            return self._query_angle_deg()
+
+    def _query_angle_deg(self) -> float:
+        tokens = self._link.send("CT+GETOFFSETANGLE();")
+        raw = parse_kv(tokens).get("offsetangle")
         if raw is None:
             raise RuntimeError(
                 "CT+GETOFFSETANGLE() returned no OffsetAngle value; "
-                f"got {sorted(values)} instead"
+                f"got {[t.raw for t in tokens]} instead"
             )
         return parse_angle(raw) * self._dir_sign
 
@@ -681,6 +693,8 @@ class Turntable(Motor, EasyResource):
             else self._speed_grade,
             "invert_direction": self._invert_direction,
             "is_moving": self._moving,
+            # How often replies have gone wrong since the module started.
+            "link_stats": self._link.stats(),
         }
 
     async def _do_raw(self, ct: str) -> Dict[str, ValueTypes]:

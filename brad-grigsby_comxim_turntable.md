@@ -153,9 +153,23 @@ Cached identity plus a live position read.
   "position_rev": -0.407,
   "speed_grade": 1,
   "invert_direction": false,
-  "is_moving": false
+  "is_moving": false,
+  "link_stats": {
+    "commands": 2840,
+    "timeouts": 0,
+    "garbled_acks": 1,
+    "unterminated_replies": 3,
+    "unrecognized_tokens": 0
+  }
 }
 ```
+
+`link_stats` counts, since the module started, how many commands were sent and
+how many replies went wrong: `timeouts` (no answer in `command_timeout_s`),
+`garbled_acks` (the OK arrived as something like `CR+OKG`),
+`unterminated_replies` (a reply whose final `;` never came, taken as complete
+once the line went quiet) and `unrecognized_tokens`. Each of these also logs a
+warning with the raw bytes the turntable sent just before it.
 
 ### `to_zero`
 

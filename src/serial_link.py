@@ -32,12 +32,13 @@ Everything here is blocking/threaded. The Viam model drives it from an executor.
 
 import threading
 import time
-from typing import Dict, Iterable, List, Optional
+from collections import deque
+from typing import Deque, Dict, Iterable, List, Optional, Tuple
 
 import serial
 from serial.tools import list_ports
 
-from ct_protocol import ERR, EVENT, OK, Token, Tokenizer, describe_error
+from ct_protocol import ERR, EVENT, OK, OTHER, Token, Tokenizer, describe_error
 
 # The CH340 USB-serial bridge these turntables ship with. Used to pick the right
 # port when `serial_path` is left out of the config.
@@ -55,6 +56,17 @@ _POLL_INTERVAL_S = 0.1
 # After opening the port, swallow whatever the device has already queued up
 # (stale heartbeats, a leftover event from before we attached) for this long.
 _DRAIN_S = 0.3
+
+# A partial token that has sat unchanged this long is taken as finished. The
+# turntable has been seen to send a reply whose final `;` is wrong or missing
+# (CONSULT-2305, CONSULT-2377); a whole reply arrives within milliseconds, so a
+# token still open after this is not going to be closed. Heartbeat bytes don't
+# count as activity: they keep arriving once a second forever.
+_IDLE_FLUSH_S = 0.3
+
+# How many of the most recent reads are kept, raw, to show in a warning when a
+# reply goes wrong. A run of nothing but heartbeat bytes counts as one.
+_RX_HISTORY = 24
 
 
 class CTError(Exception):
@@ -136,6 +148,21 @@ class SerialLink:
         self._closing = False
 
         # Guarded by _cond.
+        # The tokenizer's held partial token as of the last read, and when it
+        # last changed - what the idle flush measures.
+        self._pending_seen = ""
+        self._pending_since = 0.0
+        # The last few reads exactly as they arrived (heartbeats included),
+        # as (first arrival, last arrival, bytes), for the warnings below.
+        self._rx_history: Deque[Tuple[float, float, bytes]] = deque(maxlen=_RX_HISTORY)
+        # Counts since the module started; see stats().
+        self._stats: Dict[str, int] = {
+            "commands": 0,
+            "timeouts": 0,
+            "garbled_acks": 0,
+            "unterminated_replies": 0,
+            "unrecognized_tokens": 0,
+        }
         self._responses: List[Token] = []
         self._events: List[Token] = []
         self._error: Optional[str] = None
@@ -206,6 +233,8 @@ class SerialLink:
                 self._error = None
                 self._responses.clear()
                 self._events.clear()
+                self._pending_seen = ""
+                self._rx_history.clear()
 
             # Flush whatever the device already had queued (heartbeats, a stale
             # event from before we attached) *before* the reader starts, so the
@@ -288,20 +317,49 @@ class SerialLink:
                     self._fail(f"serial read failed on {self.port_path}: {exc}")
                 return
 
-            if not data:
-                continue
-
-            tokens = self._tokenizer.feed(data)
-            if not tokens:
-                continue
-
+            now = time.monotonic()
             with self._cond:
+                tokens: List[Token] = []
+                if data:
+                    self._record_rx(now, data)
+                    tokens = self._tokenizer.feed(data)
+
+                pending = self._tokenizer.pending
+                if pending != self._pending_seen:
+                    self._pending_seen = pending
+                    self._pending_since = now
+                elif pending and now - self._pending_since >= _IDLE_FLUSH_S:
+                    # The reply's terminator is not coming. Left where it is,
+                    # this command would time out and the leftover would fuse
+                    # onto the next reply and break that one too.
+                    flushed = self._tokenizer.flush()
+                    self._pending_seen = ""
+                    if flushed:
+                        self._stats["unterminated_replies"] += 1
+                        if self._log:
+                            self._log.warning(
+                                f"turntable reply ended without a terminator: {pending!r} sat "
+                                f"for {now - self._pending_since:.2f}s; taking it as complete. "
+                                f"{self._recent_rx()}"
+                            )
+                        tokens.extend(flushed)
+
+                if not tokens:
+                    continue
+
                 for token in tokens:
                     if token.kind == EVENT:
                         self._events.append(token)
                         if self._log:
                             self._log.debug(f"turntable event: {token.name}")
                     else:
+                        if token.kind == OTHER:
+                            self._stats["unrecognized_tokens"] += 1
+                            if self._log:
+                                self._log.warning(
+                                    f"turntable sent something unrecognized: {token.raw!r}. "
+                                    f"{self._recent_rx()}"
+                                )
                         self._responses.append(token)
                 self._cond.notify_all()
 
@@ -318,6 +376,42 @@ class SerialLink:
         except Exception:  # pragma: no cover
             pass
         self._ser = None
+
+    def _record_rx(self, now: float, data: bytes) -> None:
+        """Remember one read for _recent_rx. Callers hold _cond.
+
+        Back-to-back heartbeat-only reads fold into one entry, so an idle
+        stretch doesn't push the reply that matters out of the history.
+        """
+        if not data.strip(b"#") and self._rx_history:
+            first, _, earlier = self._rx_history[-1]
+            if not earlier.strip(b"#"):
+                self._rx_history[-1] = (first, now, earlier + data)
+                return
+        self._rx_history.append((now, now, data))
+
+    def _recent_rx(self) -> str:
+        """The last few reads as raw bytes, each with how long ago it arrived.
+
+        Goes into every warning about a reply that went wrong, so the log shows
+        what the turntable actually sent and where its heartbeat bytes fell
+        around it. Callers hold _cond.
+        """
+        if not self._rx_history:
+            return "Nothing received from the turntable since the port opened."
+        now = time.monotonic()
+        reads = []
+        for first, last, data in self._rx_history:
+            if first == last:
+                reads.append(f"-{now - first:.2f}s {data!r}")
+            else:
+                reads.append(f"-{now - first:.2f}s to -{now - last:.2f}s {len(data)} x b'#'")
+        return "Last reads from the turntable (seconds ago, raw): " + ", ".join(reads)
+
+    def stats(self) -> Dict[str, int]:
+        """How often replies have gone wrong since the module started."""
+        with self._cond:
+            return dict(self._stats)
 
     def _check_alive(self) -> None:
         """Raise if the reader reported the port dead. Callers hold _cond."""
@@ -356,7 +450,13 @@ class SerialLink:
                 self._check_alive()
                 # Anything still queued predates this command (a late reply to a
                 # timed-out one, say) and would be misattributed.
+                if self._responses and self._log:
+                    self._log.warning(
+                        f"dropping late turntable output before sending {command!r}: "
+                        f"{[t.raw for t in self._responses]}"
+                    )
                 self._responses.clear()
+                self._stats["commands"] += 1
 
             try:
                 self._ser.write(command.encode("ascii"))
@@ -380,11 +480,13 @@ class SerialLink:
                     token = self._responses.pop(0)
                     collected.append(token)
                     if token.kind == OK:
-                        if self._log and token.raw.upper() != "CR+OK":
-                            self._log.warning(
-                                f"turntable ACK for {command!r} arrived garbled as "
-                                f"{token.raw!r}; treating it as CR+OK"
-                            )
+                        if token.raw.upper() != "CR+OK":
+                            self._stats["garbled_acks"] += 1
+                            if self._log:
+                                self._log.warning(
+                                    f"turntable ACK for {command!r} arrived garbled as "
+                                    f"{token.raw!r}; treating it as CR+OK. {self._recent_rx()}"
+                                )
                         if self._log:
                             self._log.debug(f"<- {[t.raw for t in collected]}")
                         return collected
@@ -396,10 +498,19 @@ class SerialLink:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     partial = [t.raw for t in collected]
-                    raise CTTimeout(
+                    message = (
                         f"no CR+OK/CR+ERR for {command!r} within {timeout:g}s"
                         + (f" (got {partial})" if partial else "")
                     )
+                    self._stats["timeouts"] += 1
+                    # Logged here as well as raised: a caller with a shorter
+                    # deadline has already gone by now and never sees this.
+                    if self._log:
+                        self._log.warning(
+                            f"{message}; unfinished token {self._tokenizer.pending!r}. "
+                            f"{self._recent_rx()}"
+                        )
+                    raise CTTimeout(message)
                 self._cond.wait(min(remaining, _POLL_INTERVAL_S))
 
     # ------------------------------------------------------------------

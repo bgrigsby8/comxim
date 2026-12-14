@@ -178,6 +178,22 @@ class Tokenizer:
                     tokens.append(token)
         return tokens
 
+    def flush(self) -> List[Token]:
+        """End the held partial token here, as if its terminator had arrived.
+
+        For a reply whose final `;` never came (CONSULT-2377): the caller
+        decides the line has been quiet long enough that nothing more is
+        coming, and takes what is there. Left in the buffer instead, it would
+        fuse onto the front of the next reply and break that one too.
+        """
+        held, self._buffer = self._buffer, ""
+        tokens: List[Token] = []
+        for segment in _IMPLICIT_BOUNDARY.split(held):
+            token = classify(segment)
+            if token is not None:
+                tokens.append(token)
+        return tokens
+
     def reset(self) -> None:
         """Drop any partial token (used when draining a freshly opened port)."""
         self._buffer = ""
